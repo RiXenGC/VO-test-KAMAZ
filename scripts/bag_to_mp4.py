@@ -1,7 +1,6 @@
 import argparse
-from pathlib import Path
-
 import cv2
+from pathlib import Path
 from cv_bridge import CvBridge
 from rclpy.serialization import deserialize_message
 from rosbag2_py import ConverterOptions, SequentialReader, StorageFilter, StorageOptions
