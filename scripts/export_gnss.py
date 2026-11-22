@@ -21,9 +21,19 @@ QUALITY_NAMES = {
     0: "invalid", 1: "single", 2: "dgps",
     4: "rtk_fixed", 5: "rtk_float", 6: "estimated",
 }
-QUALITY_COLORS = {
-    1: "#bdbdbd", 2: "#3182bd", 4: "#d7301f", 5: "#fd8d3c",
+QUALITY_COLORS = {2: "#3182bd", 4: "#d7301f", 5: "#fd8d3c"}
+RECEIVER_COLORS = {"GNSS 1": "#1565c0", "GNSS 2": "#8e24aa"}
+RECEIVER_NAMES_RU = {"GNSS 1": "ГНСС 1", "GNSS 2": "ГНСС 2"}
+QUALITY_NAMES_RU = {
+    0: "недействительно", 1: "single, без RTK", 2: "DGPS",
+    4: "RTK fixed", 5: "RTK float", 6: "оценённое",
 }
+
+# Единое оформление графиков для отчёта.
+plt.rcParams.update({
+    "font.family": "serif", "font.serif": ["Times New Roman", "DejaVu Serif"],
+    "font.size": 18, "axes.titlesize": 18, "axes.labelsize": 18,
+})
 
 LOG_PATTERN = re.compile(r"\[(\d+\.\d+)\].*Received sentence: (\$[^\s]+)")
 
@@ -156,22 +166,27 @@ def save_csv(name, records):
 # -----//----- ГРАФИКИ И СВЕРКА -----//-----
 
 def plot_trajectory(axis, records, receiver_name):
-    """Рисует точки траектории; RTK fixed/float выделены цветом."""
+    """Рисует траекторию приёмника; RTK fixed/float выделяется отдельно."""
     x = np.array([record["east"] for record in records])
     y = np.array([record["north"] for record in records])
     quality = np.array([record["quality"] for record in records])
+    receiver_ru = RECEIVER_NAMES_RU[receiver_name]
 
-    known_quality = sorted(QUALITY_COLORS)
-    for code in known_quality + [-1]:
-        mask = ~np.isin(quality, known_quality) if code == -1 else quality == code
-        if not mask.any():
-            continue
-        label = QUALITY_NAMES.get(code, "other")
-        color = QUALITY_COLORS.get(code, "#737373")
-        axis.scatter(x[mask], y[mask], s=2, color=color, label=label)
+    # Обычные точки двух приёмников имеют разные цвета, RTK — красный/оранжевый.
+    ordinary = ~np.isin(quality, [4, 5])
+    if ordinary.any():
+        axis.plot(x[ordinary], y[ordinary], ".", markersize=2,
+                  color=RECEIVER_COLORS[receiver_name],
+                  label=f"{receiver_ru}: {QUALITY_NAMES_RU.get(1, 'без RTK')}")
+    for code in (4, 5):
+        mask = quality == code
+        if mask.any():
+            axis.scatter(x[mask], y[mask], s=5, color=QUALITY_COLORS[code],
+                         label=f"{receiver_ru}: {QUALITY_NAMES_RU[code]}")
 
-    axis.scatter(x[0], y[0], s=45, color="black", zorder=5,
-                 label=f"{receiver_name} start")
+    axis.scatter(x[0], y[0], s=55, color=RECEIVER_COLORS[receiver_name],
+                 edgecolor="white", linewidth=0.6, zorder=5,
+                 label=f"Начало записи {receiver_ru}")
 
 
 def nearest_receiver_distances(datasets):
@@ -229,17 +244,17 @@ def main():
     for name, records in datasets.items():
         plot_trajectory(axes[0], records, name)
         
-    axes[0].set_title("Full GNSS logs; common ENU origin")
-    axes[0].set_xlabel("East, m")
-    axes[0].set_ylabel("North, m")
+    axes[0].set_title("Траектории двух ГНСС за весь проезд")
+    axes[0].set_xlabel("Восток в общей системе ENU, м")
+    axes[0].set_ylabel("Север в общей системе ENU, м")
 
     for name, records in camera_data.items():
         if records:
             plot_trajectory(axes[1], records, name)
             
-    axes[1].set_title(f"Camera interval: {end - start:.3f} s")
-    axes[1].set_xlabel("East, m")
-    axes[1].set_ylabel("North, m")
+    axes[1].set_title(f"Траектории ГНСС за интервал камеры: {end - start:.1f} с")
+    axes[1].set_xlabel("Восток в общей системе ENU, м")
+    axes[1].set_ylabel("Север в общей системе ENU, м")
 
     for axis in axes:
         axis.axis("equal")
@@ -248,7 +263,12 @@ def main():
         axis.legend(dict(zip(labels, handles)).values(), dict(zip(labels, handles)).keys(),
                     loc="best")
 
-    figure.tight_layout()
+    all_quality = {record["quality"] for records in datasets.values() for record in records}
+    has_rtk = bool(all_quality.intersection({4, 5}))
+    if not has_rtk:
+        figure.suptitle("В исходных GGA отсутствуют RTK fixed/float; используется ГНСС single",
+                        fontsize=18, y=0.995)
+    figure.tight_layout(rect=[0, 0, 1, 0.94] if not has_rtk else None)
     output = RESULTS_DIR / "gnss_trajectories.png"
     figure.savefig(output, dpi=180)
     print(f"Saved: {output}")
