@@ -2,6 +2,8 @@
 images/
 one_minute/
 calib/GNSS/
+scripts/experiments/
+results/metrics/DSO_improved/
 
 # Special files
 
