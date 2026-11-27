@@ -232,7 +232,8 @@ class State:
     R: np.ndarray
     bg: np.ndarray
     ba: np.ndarray
-    log_scale: float
+    scale_value: float
+    scale_is_log: bool = True
 
     def copy(self):
         return State(
@@ -241,7 +242,8 @@ class State:
             self.R.copy(),
             self.bg.copy(),
             self.ba.copy(),
-            float(self.log_scale),
+            float(self.scale_value),
+            self.scale_is_log,
         )
 
 
@@ -266,6 +268,9 @@ class FilterConfig:
     initial_gyro_bias_std: float = 0.03
     initial_accel_bias_std: float = 1.0
     initial_scale_std: float = 2.0  # широкий диапазон, начальное s=1 не навязано жёстко
+    mount_roll_deg: float = 0.0  # крен датчика относительно кузова вокруг x (вперёд)
+    mount_pitch_deg: float = 0.0  # наклон датчика относительно кузова вокруг y (вбок)
+    scale_parameterization: str = "log"  # log для EKF; linear для UKF
     ukf_alpha: float = 1.0
     ukf_beta: float = 2.0
     ukf_kappa: float = 0.0
@@ -278,6 +283,37 @@ THETA = slice(6, 9)
 BG = slice(9, 12)
 BA = slice(12, 15)
 SCALE = 15
+
+
+def mount_rotation(config):
+    """Возвращает R_d sensor→vehicle с креном вокруг x и наклоном вокруг y."""
+    return rotation_exp([np.radians(config.mount_roll_deg), 0.0, 0.0]) @ rotation_exp(
+        [0.0, np.radians(config.mount_pitch_deg), 0.0]
+    )
+
+
+def initial_alignment_diagnostics(imu, config):
+    """Сравнивает ожидаемую и измеренную удельную силу в начале движения."""
+    mount = mount_rotation(config)
+    q0 = normalize_quaternion(
+        np.array([imu["orientation_" + axis][0] for axis in "xyzw"])
+    )
+    rotation0 = quat_to_rotation(q0)
+    gravity = mount.T @ rotation0 @ np.array([0.0, 0.0, -9.80665])
+    accel = (
+        np.column_stack([imu[f"linear_acceleration_{axis}"] for axis in "xyz"])
+        @ mount.T
+    )
+    count = min(400, len(accel))
+    measured = accel[:count].mean(axis=0)
+    expected = -gravity
+    return {
+        "mount": mount,
+        "gravity_vehicle": gravity,
+        "expected_specific_force": expected,
+        "measured_specific_force": measured,
+        "initial_accel_residual": measured - expected,
+    }
 
 
 def initial_covariance(config):
@@ -312,11 +348,19 @@ def apply_error(state, error):
     result.R = result.R @ rotation_exp(error[THETA])
     result.bg += error[BG]
     result.ba += error[BA]
-    result.log_scale += error[SCALE]
-    if not np.isfinite(result.log_scale):
+    result.scale_value += error[SCALE]
+    if not np.isfinite(result.scale_value):
         raise FloatingPointError("Масштаб стал нечисленным")
-    result.log_scale = float(np.clip(result.log_scale, -8.0, 8.0))
+    if result.scale_is_log:
+        result.scale_value = float(np.clip(result.scale_value, -8.0, 8.0))
+    else:
+        result.scale_value = float(np.clip(result.scale_value, 1e-6, 1e6))
     return result
+
+
+def scale_from_state(state):
+    """Возвращает положительный масштаб независимо от параметризации."""
+    return np.exp(state.scale_value) if state.scale_is_log else state.scale_value
 
 
 def error_between(reference, state):
@@ -327,7 +371,7 @@ def error_between(reference, state):
         rotation_log(reference.R.T @ state.R),
         state.bg - reference.bg,
         state.ba - reference.ba,
-        state.log_scale - reference.log_scale,
+        state.scale_value - reference.scale_value,
     ]
 
 
@@ -401,11 +445,11 @@ def vo_noise(state, config):
 
 def ekf_scaled_position_update(state, covariance, raw_vo_position, config):
     """Псевдоизмерение h=p_filter−s·p_vo=0 поправляет позицию и масштаб."""
-    scale = np.exp(state.log_scale)
+    scale = scale_from_state(state)
     innovation = scale * raw_vo_position - state.p
     H = np.zeros((3, ERROR_SIZE))
     H[:, P] = np.eye(3)
-    H[:, SCALE] = -scale * raw_vo_position
+    H[:, SCALE] = -scale * raw_vo_position if state.scale_is_log else -raw_vo_position
     R = vo_noise(state, config)
     return kalman_update(state, covariance, innovation, H, R, config.nis_gate)
 
@@ -517,7 +561,10 @@ def ukf_orientation_update(state, covariance, measured_rotation, config, transfo
 def ukf_scaled_position_update(state, covariance, raw_vo_position, config, transform):
     errors = transform.points(covariance)
     scaled_positions = np.array(
-        [np.exp(state.log_scale + error[SCALE]) * raw_vo_position for error in errors]
+        [
+            scale_from_state(apply_error(state, error)) * raw_vo_position
+            for error in errors
+        ]
     )
     # h=p_filter−s·p_vo, измерение псевдовеличины равно нулю.
     predicted = np.array(
@@ -544,15 +591,35 @@ def run_filter(imu, vo, config=None, method="EKF"):
         raise ValueError("method должен быть EKF или UKF")
     transform = UnscentedTransform(config) if method == "UKF" else None
     times = imu["timestamp"]
-    gyro = np.column_stack([imu[f"angular_velocity_{axis}"] for axis in "xyz"])
-    accel = np.column_stack([imu[f"linear_acceleration_{axis}"] for axis in "xyz"])
+    mount = mount_rotation(config)
+
+    # Переводим измерения и начальную мировую систему из датчика в кузов.
+    gyro = (
+        np.column_stack([imu[f"angular_velocity_{axis}"] for axis in "xyz"]) @ mount.T
+    )
+    accel = (
+        np.column_stack([imu[f"linear_acceleration_{axis}"] for axis in "xyz"])
+        @ mount.T
+    )
     q = np.column_stack([imu[f"orientation_{axis}"] for axis in "xyzw"])
     q = normalize_quaternion(q)
     rotations = quat_to_rotation(q)
-    relative_rotations = rotations[0] @ rotations.transpose(0, 2, 1)
-    gravity = rotations[0] @ np.array([0.0, 0.0, -9.80665])
+    relative_rotations = mount.T @ (rotations[0] @ rotations.transpose(0, 2, 1)) @ mount
+    gravity = mount.T @ rotations[0] @ np.array([0.0, 0.0, -9.80665])
 
-    state = State(np.zeros(3), np.zeros(3), np.eye(3), np.zeros(3), np.zeros(3), 0.0)
+    scale_is_log = config.scale_parameterization == "log"
+    if config.scale_parameterization not in ("log", "linear"):
+        raise ValueError("scale_parameterization должен быть log или linear")
+    initial_scale = 0.0 if scale_is_log else 1.0
+    state = State(
+        np.zeros(3),
+        np.zeros(3),
+        np.eye(3),
+        np.zeros(3),
+        np.zeros(3),
+        initial_scale,
+        scale_is_log,
+    )
     covariance = initial_covariance(config)
     count = len(times)
     output = {
@@ -617,7 +684,7 @@ def run_filter(imu, vo, config=None, method="EKF"):
             orientation_accepted_history.append(accepted)
 
         while vo_index < len(vo) and vo[vo_index, 0] <= times[index]:
-            raw_position = vo[vo_index, 1:4]
+            raw_position = mount @ vo[vo_index, 1:4]
             if method == "EKF":
                 state, covariance, nis, accepted = ekf_scaled_position_update(
                     state, covariance, raw_position, config
@@ -638,7 +705,7 @@ def run_filter(imu, vo, config=None, method="EKF"):
         output["q"][index] = rotation_to_quat(state.R)
         output["bg"][index] = state.bg
         output["ba"][index] = state.ba
-        output["scale"][index] = np.exp(state.log_scale)
+        output["scale"][index] = scale_from_state(state)
         output["position_std"][index] = np.sqrt(np.maximum(np.diag(covariance)[P], 0))
         output["velocity_std"][index] = np.sqrt(np.maximum(np.diag(covariance)[V], 0))
         output["scale_std"][index] = np.sqrt(max(covariance[SCALE, SCALE], 0))
@@ -663,6 +730,10 @@ def run_filter(imu, vo, config=None, method="EKF"):
         "orientation_nis_median": float(np.median(orientation_nis)),
         "vo_nis_median": float(np.median(vo_nis)),
         "final_scale": float(output["scale"][-1, 0]),
+        "mount_roll_deg": config.mount_roll_deg,
+        "mount_pitch_deg": config.mount_pitch_deg,
+        "scale_parameterization": config.scale_parameterization,
+        "final_accel_bias": output["ba"][-1].tolist(),
     }
     return output
 

@@ -32,7 +32,7 @@ QUALITY_NAMES_RU = {
 # Единое оформление графиков для отчёта.
 plt.rcParams.update({
     "font.family": "serif", "font.serif": ["Times New Roman", "DejaVu Serif"],
-    "font.size": 18, "axes.titlesize": 18, "axes.labelsize": 18,
+    "font.size": 20, "axes.titlesize": 20, "axes.labelsize": 20,
 })
 
 LOG_PATTERN = re.compile(r"\[(\d+\.\d+)\].*Received sentence: (\$[^\s]+)")
@@ -267,7 +267,7 @@ def main():
     has_rtk = bool(all_quality.intersection({4, 5}))
     if not has_rtk:
         figure.suptitle("В исходных GGA отсутствуют RTK fixed/float; используется ГНСС single",
-                        fontsize=18, y=0.995)
+                        fontsize=20, y=0.995)
     figure.tight_layout(rect=[0, 0, 1, 0.94] if not has_rtk else None)
     output = RESULTS_DIR / "gnss_trajectories.png"
     figure.savefig(output, dpi=180)
