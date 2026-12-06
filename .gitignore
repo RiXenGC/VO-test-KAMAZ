@@ -10,6 +10,8 @@ results/VO/DSO_improved/
 
 # file types
 *.mp4
+*.gif
 *.csv
 *.txt
 *.json
+*.npz

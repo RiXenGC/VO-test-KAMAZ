@@ -25,7 +25,7 @@ QUALITY_COLORS = {2: "#3182bd", 4: "#d7301f", 5: "#fd8d3c"}
 RECEIVER_COLORS = {"GNSS 1": "#1565c0", "GNSS 2": "#8e24aa"}
 RECEIVER_NAMES_RU = {"GNSS 1": "ГНСС 1", "GNSS 2": "ГНСС 2"}
 QUALITY_NAMES_RU = {
-    0: "недействительно", 1: "single, без RTK", 2: "DGPS",
+    0: "недействительно", 1: "без RTK", 2: "DGPS",
     4: "RTK fixed", 5: "RTK float", 6: "оценённое",
 }
 
@@ -186,7 +186,7 @@ def plot_trajectory(axis, records, receiver_name):
 
     axis.scatter(x[0], y[0], s=55, color=RECEIVER_COLORS[receiver_name],
                  edgecolor="white", linewidth=0.6, zorder=5,
-                 label=f"Начало записи {receiver_ru}")
+                 label=f"Старт {receiver_ru}")
 
 
 def nearest_receiver_distances(datasets):
@@ -244,17 +244,15 @@ def main():
     for name, records in datasets.items():
         plot_trajectory(axes[0], records, name)
         
-    axes[0].set_title("Траектории двух ГНСС за весь проезд")
-    axes[0].set_xlabel("Восток в общей системе ENU, м")
-    axes[0].set_ylabel("Север в общей системе ENU, м")
+    axes[0].set_xlabel("East, м")
+    axes[0].set_ylabel("North, м")
 
     for name, records in camera_data.items():
         if records:
             plot_trajectory(axes[1], records, name)
             
-    axes[1].set_title(f"Траектории ГНСС за интервал камеры: {end - start:.1f} с")
-    axes[1].set_xlabel("Восток в общей системе ENU, м")
-    axes[1].set_ylabel("Север в общей системе ENU, м")
+    axes[1].set_xlabel("East, м")
+    axes[1].set_ylabel("North, м")
 
     for axis in axes:
         axis.axis("equal")
@@ -265,9 +263,7 @@ def main():
 
     all_quality = {record["quality"] for records in datasets.values() for record in records}
     has_rtk = bool(all_quality.intersection({4, 5}))
-    if not has_rtk:
-        figure.suptitle("В исходных GGA отсутствуют RTK fixed/float; используется ГНСС single",
-                        fontsize=20, y=0.995)
+
     figure.tight_layout(rect=[0, 0, 1, 0.94] if not has_rtk else None)
     output = RESULTS_DIR / "gnss_trajectories.png"
     figure.savefig(output, dpi=180)
