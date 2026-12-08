@@ -4,7 +4,8 @@ one_minute/
 calib/GNSS/
 scripts/experiments/
 results/metrics/DSO_improved/
-results/VO/DSO_improved/
+results/VO/ORB_constant_speed
+results/VO/ORB_no_sky_constant_speed
 
 # Special files
 

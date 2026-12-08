@@ -84,7 +84,7 @@ def add_russian_text(canvas, algorithm_names, no_sky=False):
     
     for name in algorithm_names:
         color = ALGORITHMS[name][1][::-1]
-        label = name if name == "ORB" else "Прямая VO"
+        label = name if name == "ORB" else "Упрощенная DSO"
         x += 125 if name == "ORB" else 165
         draw.text((x, 478), label, font=text_font(17), fill=color)
         
