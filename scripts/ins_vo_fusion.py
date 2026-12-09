@@ -4,90 +4,28 @@
 ГНСС в этот модуль не передаётся: он используется только во внешней оценке.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
+import time
 from pathlib import Path
 
 import numpy as np
 
 
-# -----//----- 0. Офлайн-предобработка БИНС -----//-----
-def fir_lowpass_kernel(sample_rate, cutoff=10.0, taps=101):
-    """Строит FIR с окном Хэмминга; нечётная длина даёт целую групповую задержку."""
-    if sample_rate <= 2 * cutoff:
-        raise ValueError("Частота Найквиста должна быть выше cutoff")
-    if taps < 3 or taps % 2 == 0:
-        raise ValueError("Число коэффициентов FIR должно быть нечётным и не меньше 3")
-    n = np.arange(taps) - (taps - 1) / 2
-    normalized_cutoff = cutoff / sample_rate
-    ideal = 2 * normalized_cutoff * np.sinc(2 * normalized_cutoff * n)
-    kernel = ideal * np.hamming(taps)
-    return kernel / kernel.sum()
-
-
-def lowpass_uniform(values, sample_rate, cutoff=10.0, taps=101):
-    """Фильтрует равномерно дискретные каналы без фазового сдвига (офлайн)."""
-    values = np.asarray(values, dtype=float)
-    if values.ndim == 1:
-        values = values[:, None]
-    kernel = fir_lowpass_kernel(sample_rate, cutoff, taps)
-    padding = taps // 2
-    padded = np.pad(values, ((padding, padding), (0, 0)), mode="reflect")
-    return np.column_stack(
-        [
-            np.convolve(padded[:, channel], kernel, mode="valid")
-            for channel in range(values.shape[1])
-        ]
-    )
-
-
-def filter_imu_signals(imu, cutoff=10.0, taps=101, target_rate=400.0):
-    """Фильтрует gyro/accel на равномерной сетке и возвращает копию структуры IMU."""
-    timestamps = imu["timestamp"]
-    relative_time = timestamps - timestamps[0]
-    uniform_time = np.arange(0, relative_time[-1], 1.0 / target_rate)
-    gyro_names = [f"angular_velocity_{axis}" for axis in "xyz"]
-    accel_names = [f"linear_acceleration_{axis}" for axis in "xyz"]
-    raw = np.column_stack([imu[name] for name in gyro_names + accel_names])
-    uniform = np.column_stack(
-        [
-            np.interp(uniform_time, relative_time, raw[:, channel])
-            for channel in range(raw.shape[1])
-        ]
-    )
-    filtered_uniform = lowpass_uniform(uniform, target_rate, cutoff, taps)
-    filtered = np.column_stack(
-        [
-            np.interp(relative_time, uniform_time, filtered_uniform[:, channel])
-            for channel in range(raw.shape[1])
-        ]
-    )
-    result = imu.copy()
-    for index, name in enumerate(gyro_names + accel_names):
-        result[name] = filtered[:, index]
-    return result
-
-
-def save_numeric_csv(data, path):
-    """Сохраняет числовые поля structured array без изменения исходного IMU CSV."""
-    names = [
-        name for name in data.dtype.names if np.issubdtype(data.dtype[name], np.number)
-    ]
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    np.savetxt(
-        path,
-        np.column_stack([data[name] for name in names]),
-        delimiter=",",
-        header=",".join(names),
-        comments="",
-        fmt="%.12g",
-    )
+from imu_preprocessing import (
+    filter_imu_signals,
+    fir_lowpass_kernel,
+    lowpass_uniform,
+    save_numeric_csv,
+)
 
 
 # -----//----- 1. Повороты и кватернионы (порядок xyzw) -----//-----
 def normalize_quaternion(q):
     q = np.asarray(q, dtype=float)
-    return q / np.linalg.norm(q, axis=-1, keepdims=True)
+    norms = np.linalg.norm(q, axis=-1, keepdims=True)
+    if not np.isfinite(q).all() or np.any(norms < 1e-12):
+        raise ValueError("Нулевой или нечисленный кватернион")
+    return q / norms
 
 
 def quat_multiply(q1, q2):
@@ -206,10 +144,21 @@ def rotation_exp(vector):
 
 
 def rotation_log(rotation):
-    """Логарифм поворота: матрица → вектор вращения."""
+    """Логарифм поворота с отдельной устойчивой веткой около π."""
     rotation = np.asarray(rotation)
     cosine = np.clip((np.trace(rotation, axis1=-2, axis2=-1) - 1) / 2, -1.0, 1.0)
     angle = np.arccos(cosine)
+
+    if angle > np.pi - 1e-6:
+        quaternion = normalize_quaternion(rotation_to_quat(rotation))
+        if quaternion[3] < 0:
+            quaternion = -quaternion
+        vector_norm = np.linalg.norm(quaternion[:3])
+        if vector_norm < 1e-12:
+            return np.zeros(3)
+        quaternion_angle = 2 * np.arccos(np.clip(quaternion[3], -1.0, 1.0))
+        return quaternion[:3] / vector_norm * quaternion_angle
+
     vector = np.stack(
         (
             rotation[..., 2, 1] - rotation[..., 1, 2],
@@ -225,6 +174,8 @@ def rotation_log(rotation):
 
 
 # -----//----- 2. Состояние и настраиваемые параметры -----//-----
+
+
 @dataclass
 class State:
     p: np.ndarray
@@ -232,48 +183,67 @@ class State:
     R: np.ndarray
     bg: np.ndarray
     ba: np.ndarray
-    scale_value: float
-    scale_is_log: bool = True
+    log_scale: float = 0.0
 
     def copy(self):
         return State(
-            self.p.copy(),
-            self.v.copy(),
-            self.R.copy(),
-            self.bg.copy(),
-            self.ba.copy(),
-            float(self.scale_value),
-            self.scale_is_log,
+            self.p.copy(), self.v.copy(), self.R.copy(), self.bg.copy(),
+            self.ba.copy(), float(self.log_scale),
         )
 
 
 @dataclass
 class FilterConfig:
-    gyro_noise: float = 0.04  # рад/с, спектральный эквивалент для дискретной модели
-    accel_noise: float = 0.8  # м/с²; в датасете сильная вибрация самосвала
-    gyro_bias_walk: float = 2e-4  # рад/с за sqrt(с)
-    accel_bias_walk: float = 5e-3  # м/с² за sqrt(с)
-    scale_walk: float = 1e-4  # логарифм масштаба за sqrt(с)
-    orientation_std: float = 0.04  # рад; ковариация в ROS не задана, это допущение
-    orientation_stride: int = 10  # коррекция ориентации с частотой около 40 Гц
-    vo_position_std: float = 0.20  # м, минимальная погрешность позиции VO
-    vo_relative_std: float = 0.03  # дополнительные 3% пройденного VO пути
-    nis_gate: float = 30.0  # отсев грубых выбросов VO, 3 степени свободы
-    orientation_nis_gate: float = (
-        1e4  # не блокируем восстановление после ошибочного прогноза VO
-    )
+    gyro_noise: float = 0.04
+    accel_noise: float = 0.8
+    gyro_bias_walk: float = 2e-4
+    accel_bias_walk: float = 5e-3
+    log_scale_walk: float = 1e-4
+    scale_mode: str = "estimate_log"  # estimate_log или frozen для заранее известного масштаба.
+    orientation_std: float = 0.04
+    orientation_stride: int = 10
+    vo_position_std: float = 0.20
+    vo_relative_std: float = 0.03
+    nis_gate: float = 30.0
+    orientation_nis_gate: float = 1e4
     initial_position_std: float = 1.0
-    initial_velocity_std: float = 10.0  # самосвал уже движется в начале записи
+    initial_velocity: np.ndarray = dataclass_field(default_factory=lambda: np.zeros(3))
+    initial_log_scale: float = 0.0
+    initial_velocity_std: float = 10.0
     initial_orientation_std: float = 0.05
     initial_gyro_bias_std: float = 0.03
     initial_accel_bias_std: float = 1.0
-    initial_scale_std: float = 2.0  # широкий диапазон, начальное s=1 не навязано жёстко
-    mount_roll_deg: float = 0.0  # крен датчика относительно кузова вокруг x (вперёд)
-    mount_pitch_deg: float = 0.0  # наклон датчика относительно кузова вокруг y (вбок)
-    scale_parameterization: str = "log"  # log для EKF; linear для UKF
+    initial_log_scale_std: float = 2.0
+    mount_x_deg: float = -16.5  # Поворот по часовой стрелке при взгляде против +X.
+    mount_z_deg: float = 0.5
     ukf_alpha: float = 1.0
     ukf_beta: float = 2.0
     ukf_kappa: float = 0.0
+    use_orientation_updates: bool = True
+    use_vo_updates: bool = True
+    initialization_mode: str = "programmatic"
+    external_state: State | None = None
+    static_window: int = 400
+    static_gyro_std_max: float = 0.03
+    static_accel_std_max: float = 0.5
+    visual_model: str = "aligned_position_no_lever"
+    R_WV: np.ndarray = dataclass_field(default_factory=lambda: np.eye(3))
+    t_WV: np.ndarray = dataclass_field(default_factory=lambda: np.zeros(3))
+    t_BC: np.ndarray = dataclass_field(default_factory=lambda: np.zeros(3))
+    calibration_status: str = "unverified_zero_map_and_lever_assumptions"
+    time_policy: str = "skip_duplicates"
+    max_imu_dt: float = 0.1
+    large_update_norm: float = 50.0
+    log_scale_min: float = -8.0
+    log_scale_max: float = 8.0
+    scenario: str = "nominal"
+    dropout_intervals: tuple = ()
+    vo_gap_threshold_s: float = 0.25
+    vo_extra_std: float = 0.0
+    vo_outlier_amplitude: float = 0.0
+    vo_outlier_stride: int = 100
+    vo_time_shift: float = 0.0
+    random_seed: int = 42
 
 
 ERROR_SIZE = 16
@@ -286,34 +256,10 @@ SCALE = 15
 
 
 def mount_rotation(config):
-    """Возвращает R_d sensor→vehicle с креном вокруг x и наклоном вокруг y."""
-    return rotation_exp([np.radians(config.mount_roll_deg), 0.0, 0.0]) @ rotation_exp(
-        [0.0, np.radians(config.mount_pitch_deg), 0.0]
-    )
-
-
-def initial_alignment_diagnostics(imu, config):
-    """Сравнивает ожидаемую и измеренную удельную силу в начале движения."""
-    mount = mount_rotation(config)
-    q0 = normalize_quaternion(
-        np.array([imu["orientation_" + axis][0] for axis in "xyzw"])
-    )
-    rotation0 = quat_to_rotation(q0)
-    gravity = mount.T @ rotation0 @ np.array([0.0, 0.0, -9.80665])
-    accel = (
-        np.column_stack([imu[f"linear_acceleration_{axis}"] for axis in "xyz"])
-        @ mount.T
-    )
-    count = min(400, len(accel))
-    measured = accel[:count].mean(axis=0)
-    expected = -gravity
-    return {
-        "mount": mount,
-        "gravity_vehicle": gravity,
-        "expected_specific_force": expected,
-        "measured_specific_force": measured,
-        "initial_accel_residual": measured - expected,
-    }
+    """Поворот датчик → кузов: сначала OX, затем небольшой поворот OZ."""
+    roll_x = rotation_exp([np.radians(config.mount_x_deg), 0.0, 0.0])
+    yaw_z = rotation_exp([0.0, 0.0, np.radians(config.mount_z_deg)])
+    return yaw_z @ roll_x
 
 
 def initial_covariance(config):
@@ -323,13 +269,25 @@ def initial_covariance(config):
         np.full(3, config.initial_orientation_std),
         np.full(3, config.initial_gyro_bias_std),
         np.full(3, config.initial_accel_bias_std),
-        config.initial_scale_std,
+        0.0 if config.scale_mode == "frozen" else config.initial_log_scale_std,
     ]
     return np.diag(std**2)
 
 
+def process_noise(config, dt):
+    """Единая дискретная ковариация процесса для ESKF и UKF."""
+    Q = np.zeros((ERROR_SIZE, ERROR_SIZE))
+    Q[V, V] = np.eye(3) * config.accel_noise**2 * dt
+    Q[P, P] = np.eye(3) * config.accel_noise**2 * dt**3 / 3
+    Q[THETA, THETA] = np.eye(3) * config.gyro_noise**2 * dt
+    Q[BG, BG] = np.eye(3) * config.gyro_bias_walk**2 * dt
+    Q[BA, BA] = np.eye(3) * config.accel_bias_walk**2 * dt
+    Q[SCALE, SCALE] = 0.0 if config.scale_mode == "frozen" else config.log_scale_walk**2 * dt
+    return Q
+
+
 def predict_state(state, gyro, accel, dt, gravity):
-    """Номинальное инерциальное движение: p, v, R по измерениям IMU."""
+    """Номинальный инерциальный прогноз без изменения смещений и логарифма масштаба."""
     omega = gyro - state.bg
     specific_force = accel - state.ba
     acceleration = state.R @ specific_force + gravity
@@ -340,65 +298,102 @@ def predict_state(state, gyro, accel, dt, gravity):
     return result
 
 
-def apply_error(state, error):
-    """Вносит поправку; ориентация обновляется на SO(3), а не сложением кватернионов."""
+def scale_from_state(state):
+    return float(np.exp(state.log_scale))
+
+
+def apply_error(state, error, protect_scale=False, config=None):
+    """Применяет локальную ошибку; ограничение масштаба происходит только при protect_scale."""
     result = state.copy()
     result.p += error[P]
     result.v += error[V]
     result.R = result.R @ rotation_exp(error[THETA])
     result.bg += error[BG]
     result.ba += error[BA]
-    result.scale_value += error[SCALE]
-    if not np.isfinite(result.scale_value):
-        raise FloatingPointError("Масштаб стал нечисленным")
-    if result.scale_is_log:
-        result.scale_value = float(np.clip(result.scale_value, -8.0, 8.0))
-    else:
-        result.scale_value = float(np.clip(result.scale_value, 1e-6, 1e6))
-    return result
-
-
-def scale_from_state(state):
-    """Возвращает положительный масштаб независимо от параметризации."""
-    return np.exp(state.scale_value) if state.scale_is_log else state.scale_value
+    unbounded = result.log_scale + float(error[SCALE])
+    frozen = config is not None and config.scale_mode == "frozen"
+    result.log_scale = 0.0 if frozen else unbounded
+    clamped = False
+    if protect_scale and config is not None and not frozen:
+        bounded = float(np.clip(unbounded, config.log_scale_min, config.log_scale_max))
+        clamped = bounded != unbounded
+        result.log_scale = bounded
+    if not np.isfinite(result.log_scale):
+        raise FloatingPointError("Логарифм масштаба стал NaN/Inf")
+    return result, clamped
 
 
 def error_between(reference, state):
-    """Ошибка state относительно reference в локальных координатах ориентации."""
     return np.r_[
         state.p - reference.p,
         state.v - reference.v,
         rotation_log(reference.R.T @ state.R),
         state.bg - reference.bg,
         state.ba - reference.ba,
-        state.scale_value - reference.scale_value,
+        state.log_scale - reference.log_scale,
     ]
 
 
+def covariance_health(matrix):
+    eigenvalues = np.linalg.eigvalsh((matrix + matrix.T) / 2)
+    return {
+        "min_eigenvalue": float(eigenvalues[0]),
+        "negative_eigenvalues": int(np.sum(eigenvalues < 0)),
+    }
+
+
 def safe_covariance(matrix):
-    """Убирает численную асимметрию; симметризация не заменяет контроль NIS."""
     matrix = (matrix + matrix.T) / 2
     if not np.isfinite(matrix).all():
         raise FloatingPointError("Ковариация содержит NaN/Inf")
     return matrix
 
 
-def kalman_update(state, covariance, innovation, H, R, gate=30.0):
-    """EKF-коррекция с Joseph-формой ковариации и контролем NIS."""
+def covariance_reset(covariance, delta_theta):
+    """Согласованный ESKF reset после правой мультипликативной поправки."""
+    G = np.eye(ERROR_SIZE)
+    G[THETA, THETA] = np.eye(3) - 0.5 * skew(delta_theta)
+    return safe_covariance(G @ covariance @ G.T)
+
+
+def kalman_update(state, covariance, innovation, H, R, gate, config):
+    """ESKF-коррекция: NIS, Joseph и согласованный reset."""
     S = H @ covariance @ H.T + R
     nis = float(innovation @ np.linalg.solve(S, innovation))
+    info = {
+        "innovation": innovation.copy(),
+        "S_diag": np.diag(S).copy(),
+        "R_diag": np.diag(R).copy(),
+        "log_scale_before": float(state.log_scale),
+        "log_scale_after": float(state.log_scale),
+        "delta_norm": 0.0,
+        "delta_theta_norm": 0.0,
+        "scale_clamped": False,
+        "reset": False,
+        "large_update": False,
+    }
     if not np.isfinite(nis):
         raise FloatingPointError("NIS содержит NaN/Inf")
     if nis > gate:
-        return state, covariance, nis, False
+        return state, covariance, nis, False, info
+
     K = np.linalg.solve(S, (covariance @ H.T).T).T
-    corrected = apply_error(state, K @ innovation)
-    I = np.eye(ERROR_SIZE)
-    covariance = (I - K @ H) @ covariance @ (I - K @ H).T + K @ R @ K.T
-    return corrected, safe_covariance(covariance), nis, True
+    delta = K @ innovation
+    corrected, clamped = apply_error(state, delta, protect_scale=True, config=config)
+    covariance = (np.eye(ERROR_SIZE) - K @ H) @ covariance @ (np.eye(ERROR_SIZE) - K @ H).T
+    covariance = covariance + K @ R @ K.T
+    covariance = covariance_reset(covariance, delta[THETA])
+    info.update(
+        delta_norm=float(np.linalg.norm(delta)),
+        delta_theta_norm=float(np.linalg.norm(delta[THETA])),
+        scale_clamped=clamped,
+        log_scale_after=float(corrected.log_scale),
+        reset=True,
+        large_update=bool(np.linalg.norm(delta) > config.large_update_norm),
+    )
+    return corrected, safe_covariance(covariance), nis, True, info
 
 
-# -----//----- 3. EKF: прогноз и два типа измерений -----//-----
 def ekf_predict(state, covariance, gyro, accel, dt, gravity, config):
     predicted = predict_state(state, gyro, accel, dt, gravity)
     omega = gyro - state.bg
@@ -411,15 +406,7 @@ def ekf_predict(state, covariance, gyro, accel, dt, gravity, config):
     F[THETA, BG] = -np.eye(3) * dt
     F[P, THETA] = 0.5 * F[V, THETA] * dt
     F[P, BA] = 0.5 * F[V, BA] * dt
-
-    Q = np.zeros((ERROR_SIZE, ERROR_SIZE))
-    Q[V, V] = np.eye(3) * config.accel_noise**2 * dt
-    Q[THETA, THETA] = np.eye(3) * config.gyro_noise**2 * dt
-    Q[BG, BG] = np.eye(3) * config.gyro_bias_walk**2 * dt
-    Q[BA, BA] = np.eye(3) * config.accel_bias_walk**2 * dt
-    Q[SCALE, SCALE] = config.scale_walk**2 * dt
-    Q[P, P] = np.eye(3) * config.accel_noise**2 * dt**3 / 3
-    covariance = F @ covariance @ F.T + Q
+    covariance = F @ covariance @ F.T + process_noise(config, dt)
     return predicted, safe_covariance(covariance)
 
 
@@ -433,7 +420,7 @@ def ekf_orientation_update(state, covariance, measured_rotation, config):
     H[:, THETA] = np.eye(3)
     R = np.eye(3) * config.orientation_std**2
     return kalman_update(
-        state, covariance, innovation, H, R, config.orientation_nis_gate
+        state, covariance, innovation, H, R, config.orientation_nis_gate, config
     )
 
 
@@ -443,414 +430,713 @@ def vo_noise(state, config):
     return np.eye(3) * variance
 
 
-def ekf_scaled_position_update(state, covariance, raw_vo_position, config):
-    """Псевдоизмерение h=p_filter−s·p_vo=0 поправляет позицию и масштаб."""
+def visual_measurement(state, raw_vo_position, config):
+    """Общая визуальная модель h_V и её якобиан для ESKF."""
     scale = scale_from_state(state)
-    innovation = scale * raw_vo_position - state.p
+    rotated_map = config.R_WV @ raw_vo_position
     H = np.zeros((3, ERROR_SIZE))
     H[:, P] = np.eye(3)
-    H[:, SCALE] = -scale * raw_vo_position if state.scale_is_log else -raw_vo_position
-    R = vo_noise(state, config)
-    return kalman_update(state, covariance, innovation, H, R, config.nis_gate)
+    if config.visual_model == "sim3_map_with_lever":
+        h = state.p + state.R @ config.t_BC - scale * rotated_map - config.t_WV
+        H[:, THETA] = -state.R @ skew(config.t_BC)
+    elif config.visual_model == "aligned_position_no_lever":
+        h = state.p - scale * rotated_map - config.t_WV
+    else:
+        raise ValueError(f"Неизвестная visual_model: {config.visual_model}")
+    H[:, SCALE] = 0.0 if config.scale_mode == "frozen" else -scale * rotated_map
+    return h, H
 
 
-# -----//----- 4. UKF: сигма-точки без якобианов -----//-----
+def visual_information(state, raw_vo_position, config):
+    """Линейизованный информационный вклад визуального измерения HᵀR⁻¹H."""
+    _, H = visual_measurement(state, raw_vo_position, config)
+    variance = np.diag(vo_noise(state, config))
+    return H.T @ (H / variance[:, None])
+
+
+def conditional_scale_information(information):
+    """Информация λ после исключения остальных компонент через дополнение Шура."""
+    rest = (information[:SCALE, :SCALE] + information[:SCALE, :SCALE].T) / 2
+    cross = information[SCALE, :SCALE]
+    eigenvalues = np.linalg.eigvalsh(rest)
+    positive = eigenvalues[eigenvalues > 1e-12]
+    rank = int(np.sum(positive > 0))
+    condition = float(eigenvalues.max() / positive.min()) if len(positive) else np.inf
+    conditional = information[SCALE, SCALE] - cross @ np.linalg.pinv(rest) @ cross.T
+    return float(conditional), rank, condition
+
+
+def ekf_visual_update(state, covariance, raw_vo_position, config):
+    h, H = visual_measurement(state, raw_vo_position, config)
+    innovation = -h
+    return kalman_update(state, covariance, innovation, H, vo_noise(state, config), config.nis_gate, config)
+
+
 class UnscentedTransform:
     def __init__(self, config):
-        n = ERROR_SIZE
-        self.n = n
+        self.n = ERROR_SIZE
+        n = self.n
         self.lambda_ = config.ukf_alpha**2 * (n + config.ukf_kappa) - n
+        if n + self.lambda_ <= 0:
+            raise ValueError("n + lambda_UT должно быть положительным")
         self.gamma = np.sqrt(n + self.lambda_)
         self.weights_mean = np.full(2 * n + 1, 1 / (2 * (n + self.lambda_)))
         self.weights_cov = self.weights_mean.copy()
         self.weights_mean[0] = self.lambda_ / (n + self.lambda_)
-        self.weights_cov[0] = self.weights_mean[0] + (
-            1 - config.ukf_alpha**2 + config.ukf_beta
-        )
+        self.weights_cov[0] = self.weights_mean[0] + 1 - config.ukf_alpha**2 + config.ukf_beta
+        if not np.isfinite(self.weights_mean).all() or not np.isfinite(self.weights_cov).all():
+            raise ValueError("Веса UKF содержат NaN/Inf")
+        self.events = []
 
-    def points(self, covariance):
+    def points(self, covariance, stage="unspecified", timestamp=np.nan):
+        health = covariance_health(covariance)
         jitter = 0.0
-        for _ in range(6):
+        attempts = 0
+        used_eigen = False
+        for attempt in range(6):
+            attempts = attempt + 1
             try:
                 root = np.linalg.cholesky(covariance + np.eye(self.n) * jitter)
                 break
             except np.linalg.LinAlgError:
                 jitter = 1e-12 if jitter == 0 else jitter * 10
         else:
+            used_eigen = True
             eigenvalues, eigenvectors = np.linalg.eigh(covariance)
             root = eigenvectors @ np.diag(np.sqrt(np.maximum(eigenvalues, 1e-12)))
-        offsets = np.concatenate(
+        if jitter > 0 or used_eigen or health["negative_eigenvalues"]:
+            self.events.append({
+                "timestamp": float(timestamp),
+                "stage": stage,
+                "attempts": attempts,
+                "jitter": float(jitter),
+                "used_eigen": used_eigen,
+                "input_min_eigenvalue": health["min_eigenvalue"],
+                "input_negative_eigenvalues": health["negative_eigenvalues"],
+            })
+        return np.concatenate(
             (np.zeros((1, self.n)), self.gamma * root.T, -self.gamma * root.T), axis=0
         )
-        return offsets
 
 
-def ukf_predict(state, covariance, gyro, accel, dt, gravity, config, transform):
+def ukf_predict(state, covariance, gyro, accel, dt, gravity, config, transform, timestamp):
     nominal = predict_state(state, gyro, accel, dt, gravity)
-    errors = transform.points(covariance)
+    errors = transform.points(covariance, "predict", timestamp)
     sigma_states = [
-        predict_state(apply_error(state, error), gyro, accel, dt, gravity)
+        predict_state(apply_error(state, error, config=config)[0], gyro, accel, dt, gravity)
         for error in errors
     ]
-    propagated_errors = np.array(
-        [error_between(nominal, sigma) for sigma in sigma_states]
-    )
-    mean_error = np.sum(transform.weights_mean[:, None] * propagated_errors, axis=0)
-    nominal = apply_error(nominal, mean_error)
-    propagated_errors = np.array(
-        [error_between(nominal, sigma) for sigma in sigma_states]
-    )
-    covariance = np.einsum(
-        "i,ij,ik->jk", transform.weights_cov, propagated_errors, propagated_errors
-    )
-
-    Q = np.zeros((ERROR_SIZE, ERROR_SIZE))
-    Q[V, V] = np.eye(3) * config.accel_noise**2 * dt
-    Q[THETA, THETA] = np.eye(3) * config.gyro_noise**2 * dt
-    Q[BG, BG] = np.eye(3) * config.gyro_bias_walk**2 * dt
-    Q[BA, BA] = np.eye(3) * config.accel_bias_walk**2 * dt
-    Q[SCALE, SCALE] = config.scale_walk**2 * dt
-    Q[P, P] = np.eye(3) * config.accel_noise**2 * dt**3 / 3
-    return nominal, safe_covariance(covariance + Q)
+    propagated = np.array([error_between(nominal, sigma) for sigma in sigma_states])
+    mean_error = np.sum(transform.weights_mean[:, None] * propagated, axis=0)
+    nominal = apply_error(nominal, mean_error, config=config)[0]
+    propagated = np.array([error_between(nominal, sigma) for sigma in sigma_states])
+    covariance = np.einsum("i,ij,ik->jk", transform.weights_cov, propagated, propagated)
+    return nominal, safe_covariance(covariance + process_noise(config, dt))
 
 
 def ukf_measurement_update(
-    state,
-    covariance,
-    predicted_measurements,
-    measurement,
-    measurement_covariance,
-    transform,
-    gate=30.0,
+    state, covariance, predicted_measurements, measurement, measurement_covariance,
+    transform, gate, errors, config,
 ):
-    """Общая UKF-коррекция по уже вычисленным нелинейным измерениям сигма-точек."""
-    errors = transform.points(covariance)
+    """UKF-коррекция по одному набору сигма-точек."""
     mean_z = np.sum(transform.weights_mean[:, None] * predicted_measurements, axis=0)
     dz = predicted_measurements - mean_z
     S = np.einsum("i,ij,ik->jk", transform.weights_cov, dz, dz) + measurement_covariance
     cross = np.einsum("i,ij,ik->jk", transform.weights_cov, errors, dz)
     innovation = measurement - mean_z
     nis = float(innovation @ np.linalg.solve(S, innovation))
+    info = {
+        "innovation": innovation.copy(),
+        "S_diag": np.diag(S).copy(),
+        "R_diag": np.diag(measurement_covariance).copy(),
+        "log_scale_before": float(state.log_scale),
+        "log_scale_after": float(state.log_scale),
+        "delta_norm": 0.0,
+        "delta_theta_norm": 0.0,
+        "scale_clamped": False,
+        "reset": False,
+        "large_update": False,
+    }
     if not np.isfinite(nis):
         raise FloatingPointError("NIS UKF содержит NaN/Inf")
     if nis > gate:
-        return state, covariance, nis, False
+        return state, covariance, nis, False, info
     K = np.linalg.solve(S, cross.T).T
-    corrected = apply_error(state, K @ innovation)
+    delta = K @ innovation
+    corrected, clamped = apply_error(state, delta, protect_scale=True, config=config)
     covariance = covariance - K @ S @ K.T
-    return corrected, safe_covariance(covariance), nis, True
+    info.update(
+        delta_norm=float(np.linalg.norm(delta)),
+        delta_theta_norm=float(np.linalg.norm(delta[THETA])),
+        scale_clamped=clamped,
+        log_scale_after=float(corrected.log_scale),
+        large_update=bool(np.linalg.norm(delta) > config.large_update_norm),
+    )
+    return corrected, safe_covariance(covariance), nis, True, info
 
 
-def ukf_orientation_update(state, covariance, measured_rotation, config, transform):
-    errors = transform.points(covariance)
+def ukf_orientation_update(state, covariance, measured_rotation, config, transform, timestamp):
+    errors = transform.points(covariance, "orientation", timestamp)
     rotations = np.array([state.R @ rotation_exp(error[THETA]) for error in errors])
     predicted = np.array([rotation_log(state.R.T @ rotation) for rotation in rotations])
     measurement = rotation_log(state.R.T @ measured_rotation)
-    R = np.eye(3) * config.orientation_std**2
     return ukf_measurement_update(
-        state,
-        covariance,
-        predicted,
-        measurement,
-        R,
-        transform,
-        config.orientation_nis_gate,
+        state, covariance, predicted, measurement,
+        np.eye(3) * config.orientation_std**2, transform,
+        config.orientation_nis_gate, errors, config,
     )
 
 
-def ukf_scaled_position_update(state, covariance, raw_vo_position, config, transform):
-    errors = transform.points(covariance)
-    scaled_positions = np.array(
-        [
-            scale_from_state(apply_error(state, error)) * raw_vo_position
-            for error in errors
-        ]
-    )
-    # h=p_filter−s·p_vo, измерение псевдовеличины равно нулю.
-    predicted = np.array(
-        [(state.p + error[P]) - value for value, error in zip(scaled_positions, errors)]
-    )
-    measurement = np.zeros(3)
+def ukf_visual_update(state, covariance, raw_vo_position, config, transform, timestamp):
+    errors = transform.points(covariance, "visual", timestamp)
+    predicted = np.array([
+        visual_measurement(apply_error(state, error, config=config)[0], raw_vo_position, config)[0]
+        for error in errors
+    ])
     return ukf_measurement_update(
-        state,
-        covariance,
-        predicted,
-        measurement,
-        vo_noise(state, config),
-        transform,
-        config.nis_gate,
+        state, covariance, predicted, np.zeros(3), vo_noise(state, config),
+        transform, config.nis_gate, errors, config,
     )
 
 
-# -----//----- 5. Последовательный запуск по исходным меткам IMU -----//-----
-def run_filter(imu, vo, config=None, method="EKF"):
-    """Прогоняет EKF/UKF; vo содержит TUM-строки, ГНСС сюда не поступает."""
-    if config is None:
-        config = FilterConfig()
-    if method not in ("EKF", "UKF"):
-        raise ValueError("method должен быть EKF или UKF")
-    transform = UnscentedTransform(config) if method == "UKF" else None
-    times = imu["timestamp"]
+def prepare_imu(imu, config):
     mount = mount_rotation(config)
-
-    # Переводим измерения и начальную мировую систему из датчика в кузов.
-    gyro = (
-        np.column_stack([imu[f"angular_velocity_{axis}"] for axis in "xyz"]) @ mount.T
-    )
-    accel = (
-        np.column_stack([imu[f"linear_acceleration_{axis}"] for axis in "xyz"])
-        @ mount.T
-    )
+    gyro = np.column_stack([imu[f"angular_velocity_{axis}"] for axis in "xyz"]) @ mount.T
+    accel = np.column_stack([imu[f"linear_acceleration_{axis}"] for axis in "xyz"]) @ mount.T
     q = np.column_stack([imu[f"orientation_{axis}"] for axis in "xyzw"])
-    q = normalize_quaternion(q)
-    rotations = quat_to_rotation(q)
-    relative_rotations = mount.T @ (rotations[0] @ rotations.transpose(0, 2, 1)) @ mount
-    gravity = mount.T @ rotations[0] @ np.array([0.0, 0.0, -9.80665])
+    if not np.isfinite(q).all() or np.linalg.norm(q, axis=1).min() < 1e-12:
+        raise ValueError("Обнаружен нулевой или нечисленный кватернион")
+    rotations = quat_to_rotation(normalize_quaternion(q))
+    # sensor_msgs/Imu задаёт R_OD: датчик → мир. Нужны R_BO,0 и R_B0,Bk.
+    relative = mount @ rotations[0].T @ rotations @ mount.T
+    gravity = mount @ rotations[0].T @ np.array([0.0, 0.0, -9.80665])
+    return {
+        "gyro": gyro, "accel": accel, "relative_rotations": relative,
+        "gravity": gravity, "mount": mount,
+    }
 
-    scale_is_log = config.scale_parameterization == "log"
-    if config.scale_parameterization not in ("log", "linear"):
-        raise ValueError("scale_parameterization должен быть log или linear")
-    initial_scale = 0.0 if scale_is_log else 1.0
+
+def static_window_index(gyro, accel, config):
+    """Возвращает индекс первого окна с малыми стандартными отклонениями каналов."""
+    window = config.static_window
+    for start in range(0, len(gyro) - window + 1, max(1, window // 4)):
+        gyro_std = gyro[start:start + window].std(axis=0).max()
+        accel_std = accel[start:start + window].std(axis=0).max()
+        if gyro_std <= config.static_gyro_std_max and accel_std <= config.static_accel_std_max:
+            return start
+    return None
+
+
+def initialize_filter(prepared, config):
+    """Явная инициализация: external, static или программный макет."""
+    if config.external_state is not None:
+        external = config.external_state.copy()
+        if config.scale_mode == "frozen":
+            external.log_scale = 0.0
+        return external, initial_covariance(config), {
+            "mode": "external", "static_confirmed": False,
+        }
+
+    static_index = None
+    if config.initialization_mode == "static":
+        static_index = static_window_index(prepared["gyro"], prepared["accel"], config)
+
+    if static_index is not None:
+        window = config.static_window
+        gyro_mean = prepared["gyro"][static_index:static_index + window].mean(axis=0)
+        accel_mean = prepared["accel"][static_index:static_index + window].mean(axis=0)
+        expected_force = -prepared["gravity"]
+        state = State(
+            np.zeros(3), np.zeros(3), np.eye(3), gyro_mean,
+            accel_mean - expected_force, 0.0,
+        )
+        diagnostics = {
+            "mode": "static", "static_confirmed": True,
+            "static_start_index": int(static_index),
+            "static_samples": int(window),
+            "measured_specific_force": accel_mean.tolist(),
+            "expected_specific_force": expected_force.tolist(),
+            "initial_accel_residual": (accel_mean - expected_force).tolist(),
+        }
+        return state, initial_covariance(config), diagnostics
+
+    if config.initialization_mode not in ("programmatic", "static"):
+        raise ValueError(f"Неизвестный initialization_mode: {config.initialization_mode}")
+    sample_count = min(config.static_window, len(prepared["gyro"]))
+    measured_force = prepared["accel"][:sample_count].mean(axis=0)
+    expected_force = -prepared["gravity"]
+    residual = measured_force - expected_force
     state = State(
-        np.zeros(3),
-        np.zeros(3),
-        np.eye(3),
-        np.zeros(3),
-        np.zeros(3),
-        initial_scale,
-        scale_is_log,
+        np.zeros(3), config.initial_velocity.copy(), np.eye(3),
+        np.zeros(3), np.zeros(3), float(config.initial_log_scale),
     )
-    covariance = initial_covariance(config)
-    count = len(times)
+    return state, initial_covariance(config), {
+        "mode": "programmatic",
+        "static_confirmed": False,
+        "static_samples_checked": int(sample_count),
+        "initial_velocity": state.v.tolist(),
+        "initial_log_scale": float(state.log_scale),
+        "initial_scale": scale_from_state(state),
+        "measured_specific_force": measured_force.tolist(),
+        "expected_specific_force": expected_force.tolist(),
+        "initial_accel_residual": residual.tolist(),
+        "gravity_norm": float(np.linalg.norm(prepared["gravity"])),
+        "measured_specific_force_norm": float(np.linalg.norm(measured_force)),
+        "initial_accel_residual_norm": float(np.linalg.norm(residual)),
+        "warning": "Стоянка не подтверждена; начальные скорость и масштаб заданы конфигурацией как априорные оценки",
+    }
+
+
+def speed_scale_initialization(vo, speed_mps, window_s=1.5):
+    """Оценивает начальный масштаб по заданной скорости и начальному пути VO."""
+    vo = np.asarray(vo, dtype=float)
+    if vo.ndim != 2 or vo.shape[1] != 8 or len(vo) < 3:
+        raise ValueError("Для инициализации масштаба нужны не менее трёх поз TUM")
+    if not np.isfinite(speed_mps) or speed_mps <= 0:
+        raise ValueError("Начальная скорость должна быть положительной")
+
+    selected = vo[vo[:, 0] <= vo[0, 0] + window_s + 1e-9]
+    if len(selected) < 3:
+        raise ValueError("Недостаточно поз VO в окне инициализации масштаба")
+    positions = selected[:, 1:4]
+    if not np.isfinite(positions).all():
+        raise ValueError("Начальная траектория VO содержит NaN/Inf")
+
+    path_length = float(np.linalg.norm(np.diff(positions, axis=0), axis=1).sum())
+    duration = float(selected[-1, 0] - selected[0, 0])
+    if path_length <= 1e-9 or duration <= 0:
+        raise ValueError("Вырожденный начальный участок VO для оценки масштаба")
+
+    scale = speed_mps * duration / path_length
+    diagnostics = {
+        "mode": "initial_speed_path",
+        "requested_window_s": float(window_s),
+        "actual_duration_s": duration,
+        "samples": int(len(selected)),
+        "speed_mps": float(speed_mps),
+        "visual_path_length": path_length,
+        "scale": float(scale),
+        "log_scale": float(np.log(scale)),
+        "start_timestamp": float(selected[0, 0]),
+        "end_timestamp": float(selected[-1, 0]),
+        "constraint": "prior_only_not_constant_speed",
+    }
+    return float(np.log(scale)), diagnostics
+
+
+def motion_map_alignment(
+    vo,
+    gravity,
+    imu_timestamp,
+    imu_relative_rotations,
+    window_s=10.0,
+):
+    """Согласует карту по движению, а знак нормали — по поворотам БИНС без ГНСС."""
+    vo = np.asarray(vo, dtype=float)
+    if vo.ndim != 2 or vo.shape[1] != 8 or len(vo) < 10:
+        raise ValueError("Для согласования карты нужны не менее десяти поз TUM")
+
+    selected = vo[vo[:, 0] <= vo[0, 0] + window_s + 1e-9]
+    if len(selected) < 10:
+        raise ValueError("Недостаточно поз VO в окне согласования карты")
+    points = selected[:, 1:4]
+    centered = points - points.mean(axis=0)
+    _, singular_values, visual_basis = np.linalg.svd(centered, full_matrices=False)
+    if singular_values[0] <= 1e-9:
+        raise ValueError("Вырожденная траектория для согласования карты")
+
+    visual_forward = visual_basis[0]
+    if visual_forward @ (points[-1] - points[0]) < 0:
+        visual_forward = -visual_forward
+
+    up = -np.asarray(gravity, dtype=float) / np.linalg.norm(gravity)
+    world_forward = np.array([0.0, 1.0, 0.0])  # По схеме БИНС ось OY направлена вперёд.
+    world_forward = world_forward - (world_forward @ up) * up
+    world_forward /= np.linalg.norm(world_forward)
+    world_left = np.cross(up, world_forward)
+    world_left /= np.linalg.norm(world_left)
+    world_basis = np.column_stack((world_forward, world_left, up))
+
+    times = np.asarray(imu_timestamp, dtype=float)
+    rotations = np.asarray(imu_relative_rotations, dtype=float)
+    right = np.searchsorted(times, selected[:, 0]).clip(1, len(times) - 1)
+    left = right - 1
+    nearest = np.where(
+        np.abs(times[left] - selected[:, 0]) <= np.abs(times[right] - selected[:, 0]),
+        left,
+        right,
+    )
+    time_offsets = np.abs(times[nearest] - selected[:, 0])
+    visual_rotations = quat_to_rotation(selected[:, 4:8])
+    initial_visual_rotation = visual_rotations[0]
+
+    candidates = []
+    for normal_sign in (1.0, -1.0):
+        visual_normal = normal_sign * visual_basis[-1]
+        visual_left = np.cross(visual_normal, visual_forward)
+        visual_left /= np.linalg.norm(visual_left)
+        visual_normal = np.cross(visual_forward, visual_left)
+        visual_normal /= np.linalg.norm(visual_normal)
+        basis = np.column_stack((visual_forward, visual_left, visual_normal))
+        rotation = world_basis @ basis.T
+
+        residuals = []
+        for index, visual_rotation in enumerate(visual_rotations):
+            visual_relative = visual_rotation @ initial_visual_rotation.T
+            predicted = rotation @ visual_relative @ rotation.T
+            measured = rotations[nearest[index]]
+            residuals.append(np.linalg.norm(rotation_log(measured.T @ predicted)))
+        residuals = np.asarray(residuals)
+        candidates.append({
+            "normal_sign": normal_sign,
+            "rotation": rotation,
+            "median_residual_rad": float(np.median(residuals)),
+            "p95_residual_rad": float(np.percentile(residuals, 95)),
+        })
+
+    best = min(candidates, key=lambda candidate: candidate["median_residual_rad"])
+    direction_ratio = float(singular_values[0] / max(singular_values[1], 1e-12))
+    plane_ratio = float(singular_values[-1] / singular_values[0])
+    median_deg = float(np.degrees(best["median_residual_rad"]))
+    quality_pass = bool(
+        direction_ratio >= 5.0
+        and plane_ratio <= 0.05
+        and median_deg <= 15.0
+        and time_offsets.max() <= 0.02
+    )
+    diagnostics = {
+        "mode": "motion_plane_with_imu_rotation_check",
+        "requested_window_s": float(window_s),
+        "actual_duration_s": float(selected[-1, 0] - selected[0, 0]),
+        "samples": int(len(selected)),
+        "singular_values": singular_values.tolist(),
+        "direction_ratio": direction_ratio,
+        "plane_ratio": plane_ratio,
+        "plane_rms": float(singular_values[-1] / np.sqrt(len(selected))),
+        "R_WV": best["rotation"].tolist(),
+        "rotation_determinant": float(np.linalg.det(best["rotation"])),
+        "orthogonality_error": float(np.linalg.norm(
+            best["rotation"].T @ best["rotation"] - np.eye(3)
+        )),
+        "rotation_residual_median_deg": median_deg,
+        "rotation_residual_p95_deg": float(np.degrees(best["p95_residual_rad"])),
+        "normal_candidates": [
+            {key: value for key, value in candidate.items() if key != "rotation"}
+            for candidate in candidates
+        ],
+        "max_imu_association_offset_s": float(time_offsets.max()),
+        "quality_pass": quality_pass,
+        "calibration_status": (
+            "motion_plane_with_imu_rotation_check_unverified_lever"
+            if quality_pass else "identity_fallback_failed_motion_geometry"
+        ),
+        "gnss_used": False,
+    }
+    return best["rotation"], diagnostics
+
+
+def empty_output(count, times):
     output = {
-        name: np.empty((count, size))
+        name: np.empty((count, *size) if isinstance(size, tuple) else (count, size))
         for name, size in {
-            "p": 3,
-            "v": 3,
-            "q": 4,
-            "bg": 3,
-            "ba": 3,
-            "scale": 1,
-            "position_std": 3,
-            "velocity_std": 3,
-            "scale_std": 1,
+            "p": 3, "v": 3, "q": 4, "bg": 3, "ba": 3,
+            "log_scale": 1, "scale": 1, "position_std": 3,
+            "velocity_std": 3, "orientation_std": 3, "bg_std": 3,
+            "ba_std": 3, "log_scale_std": 1, "covariance_min_eig": 1,
+            "covariance_negative_eigs": 1, "position_covariance": (3, 3),
+            "predict_s": 1, "orientation_s": 1, "visual_s": 1, "step_s": 1,
+            "vo_age": 1,
         }.items()
     }
     output["timestamp"] = times.copy()
-    vo_index = 0
-    orientation_updates = vo_updates = 0
-    orientation_rejected = vo_rejected = 0
-    orientation_nis, vo_nis = [], []
-    orientation_accepted_history, vo_accepted_history = [], []
-    vo_update_times = []
+    return output
 
-    for index in range(count):
+
+def run_filter(imu, vo=None, config=None, method="ESKF"):
+    """Последовательный ESKF/UKF по исходным меткам IMU без ГНСС внутри фильтра."""
+    config = FilterConfig() if config is None else config
+    method = "ESKF" if method.upper() == "EKF" else method.upper()
+    if method not in ("ESKF", "UKF"):
+        raise ValueError("method должен быть ESKF или UKF")
+
+    times = np.asarray(imu["timestamp"], dtype=float)
+    if len(times) == 0 or not np.isfinite(times).all():
+        raise ValueError("Пустые или нечисленные метки IMU")
+    prepared = prepare_imu(imu, config)
+    state, covariance, initialization = initialize_filter(prepared, config)
+    transform = UnscentedTransform(config) if method == "UKF" else None
+    output = empty_output(len(times), times)
+
+    if vo is None:
+        vo = np.empty((0, 8))
+    vo = np.asarray(vo, dtype=float).reshape(-1, 8)
+    rng = np.random.default_rng(config.random_seed)
+    vo_original_time = vo[:, 0].copy()
+    vo_time = vo_original_time + config.vo_time_shift
+    vo_position = vo[:, 1:4].copy()
+    if config.vo_extra_std > 0 and len(vo_position):
+        vo_position += rng.normal(0.0, config.vo_extra_std, vo_position.shape)
+    if config.vo_outlier_amplitude and len(vo_position):
+        vo_position[:: config.vo_outlier_stride, 0] += config.vo_outlier_amplitude
+
+    def in_dropout(timestamp):
+        # Интервалы сценария задаются от первой метки IMU, а не в шкале Unix.
+        relative_timestamp = timestamp - times[0]
+        return any(
+            start - 1e-9 <= relative_timestamp <= end + 1e-9
+            for start, end in config.dropout_intervals
+        )
+
+    vo_index = 0
+    counts = {
+        "orientation_accepted": 0, "orientation_rejected": 0,
+        "vo_accepted": 0, "vo_rejected": 0, "vo_duplicate": 0,
+        "vo_dropout": 0, "vo_outside_before": 0, "vo_outside_after": 0,
+        "vo_skipped_by_flag": len(vo) if not config.use_vo_updates else 0,
+    }
+    orientation_events, visual_events, clamp_events, time_events = [], [], [], []
+    information_matrix = np.zeros((ERROR_SIZE, ERROR_SIZE))
+    scale_information_events = []
+    orientation_nis, visual_nis = [], []
+    last_candidate_timestamp = None
+    last_accepted_vo_timestamp = None
+    cpu_started = time.perf_counter()
+
+    for index, timestamp in enumerate(times):
+        step_started = time.perf_counter()
+        predict_started = step_started
         if index > 0:
-            dt = times[index] - times[index - 1]
-            if method == "EKF":
+            dt = float(times[index] - times[index - 1])
+            if not np.isfinite(dt) or dt <= 0 or dt > config.max_imu_dt:
+                event = {"imu_index": index, "timestamp": float(timestamp), "dt": dt}
+                duplicate = dt == 0 and config.time_policy == "skip_duplicates"
+                if not duplicate and config.time_policy == "error":
+                    raise ValueError(f"Недопустимый интервал IMU: {event}")
+                if config.time_policy not in ("skip", "skip_duplicates", "clamp"):
+                    raise ValueError(f"Неизвестная time_policy: {config.time_policy}")
+                time_events.append({**event, "policy": config.time_policy})
+                dt = 0.0 if duplicate or config.time_policy == "skip" else config.max_imu_dt
+            if method == "ESKF":
                 state, covariance = ekf_predict(
-                    state,
-                    covariance,
-                    gyro[index - 1],
-                    accel[index - 1],
-                    dt,
-                    gravity,
-                    config,
+                    state, covariance, prepared["gyro"][index - 1],
+                    prepared["accel"][index - 1], dt, prepared["gravity"], config,
                 )
             else:
                 state, covariance = ukf_predict(
-                    state,
-                    covariance,
-                    gyro[index - 1],
-                    accel[index - 1],
-                    dt,
-                    gravity,
-                    config,
-                    transform,
+                    state, covariance, prepared["gyro"][index - 1],
+                    prepared["accel"][index - 1], dt, prepared["gravity"], config,
+                    transform, timestamp,
                 )
+        output["predict_s"][index] = time.perf_counter() - predict_started
 
-        if index % config.orientation_stride == 0:
-            if method == "EKF":
-                state, covariance, nis, accepted = ekf_orientation_update(
-                    state, covariance, relative_rotations[index], config
+        orientation_started = time.perf_counter()
+        if config.use_orientation_updates and index % config.orientation_stride == 0:
+            if method == "ESKF":
+                state, covariance, nis, accepted, info = ekf_orientation_update(
+                    state, covariance, prepared["relative_rotations"][index], config,
                 )
             else:
-                state, covariance, nis, accepted = ukf_orientation_update(
-                    state, covariance, relative_rotations[index], config, transform
+                state, covariance, nis, accepted, info = ukf_orientation_update(
+                    state, covariance, prepared["relative_rotations"][index], config,
+                    transform, timestamp,
                 )
-            orientation_updates += int(accepted)
-            orientation_rejected += int(not accepted)
+            counts["orientation_accepted" if accepted else "orientation_rejected"] += 1
             orientation_nis.append(nis)
-            orientation_accepted_history.append(accepted)
+            orientation_events.append({
+                "timestamp": float(timestamp), "imu_index": index,
+                "NIS": float(nis), "accepted": bool(accepted), **info,
+            })
+        output["orientation_s"][index] = time.perf_counter() - orientation_started
 
-        while vo_index < len(vo) and vo[vo_index, 0] <= times[index]:
-            raw_position = mount @ vo[vo_index, 1:4]
-            if method == "EKF":
-                state, covariance, nis, accepted = ekf_scaled_position_update(
-                    state, covariance, raw_position, config
-                )
-            else:
-                state, covariance, nis, accepted = ukf_scaled_position_update(
-                    state, covariance, raw_position, config, transform
-                )
-            vo_updates += int(accepted)
-            vo_rejected += int(not accepted)
-            vo_nis.append(nis)
-            vo_accepted_history.append(accepted)
-            vo_update_times.append(times[index])
+        visual_started = time.perf_counter()
+        while vo_index < len(vo) and vo_time[vo_index] <= timestamp:
+            current_vo_index = vo_index
             vo_index += 1
+            vo_timestamp = float(vo_time[current_vo_index])
+            if vo_timestamp < times[0]:
+                counts["vo_outside_before"] += 1
+                continue
+            if not config.use_vo_updates:
+                continue
+            if in_dropout(vo_timestamp):
+                counts["vo_dropout"] += 1
+                continue
+            if last_candidate_timestamp is not None and vo_timestamp <= last_candidate_timestamp:
+                counts["vo_duplicate"] += 1
+                continue
+            raw = vo_position[current_vo_index]
+            if not np.isfinite(raw).all():
+                counts["vo_rejected"] += 1
+                continue
+            if method == "ESKF":
+                state, covariance, nis, accepted, info = ekf_visual_update(state, covariance, raw, config)
+            else:
+                state, covariance, nis, accepted, info = ukf_visual_update(
+                    state, covariance, raw, config, transform, timestamp,
+                )
+            counts["vo_accepted" if accepted else "vo_rejected"] += 1
+            if accepted:
+                last_accepted_vo_timestamp = vo_timestamp
+            if accepted and config.scale_mode != "frozen":
+                information = visual_information(state, raw, config)
+                information_matrix += information
+                scale_information_events.append({
+                    "vo_timestamp": vo_timestamp,
+                    "imu_timestamp": float(timestamp),
+                    "raw_position_norm": float(np.linalg.norm(raw)),
+                    "information_log_scale": float(information[SCALE, SCALE]),
+                })
+            visual_nis.append(nis)
+            offset = float(timestamp - vo_timestamp)
+            event = {
+                "vo_timestamp": vo_timestamp,
+                "source_vo_timestamp": float(vo_original_time[current_vo_index]),
+                "imu_timestamp": float(timestamp),
+                "time_offset": offset,
+                "vo_index": current_vo_index,
+                "imu_index": index,
+                "NIS": float(nis), "accepted": bool(accepted),
+                "sync_position_bound": float(np.linalg.norm(state.v) * abs(offset)),
+                "sync_lever_bound": float(
+                    np.linalg.norm(prepared["gyro"][index] - state.bg)
+                    * abs(offset) * np.linalg.norm(config.t_BC)
+                ),
+                **info,
+            }
+            visual_events.append(event)
+            if info["scale_clamped"]:
+                clamp_events.append({
+                    "vo_timestamp": vo_timestamp, "imu_timestamp": float(timestamp),
+                    "log_scale": float(state.log_scale),
+                })
+            last_candidate_timestamp = vo_timestamp
+        output["visual_s"][index] = time.perf_counter() - visual_started
 
         output["p"][index] = state.p
         output["v"][index] = state.v
         output["q"][index] = rotation_to_quat(state.R)
         output["bg"][index] = state.bg
         output["ba"][index] = state.ba
+        output["log_scale"][index] = state.log_scale
         output["scale"][index] = scale_from_state(state)
-        output["position_std"][index] = np.sqrt(np.maximum(np.diag(covariance)[P], 0))
-        output["velocity_std"][index] = np.sqrt(np.maximum(np.diag(covariance)[V], 0))
-        output["scale_std"][index] = np.sqrt(max(covariance[SCALE, SCALE], 0))
+        output["vo_age"][index] = (
+            timestamp - last_accepted_vo_timestamp
+            if last_accepted_vo_timestamp is not None else np.nan
+        )
+        diagonal = np.diag(covariance)
+        output["position_std"][index] = np.sqrt(np.maximum(diagonal[P], 0))
+        output["velocity_std"][index] = np.sqrt(np.maximum(diagonal[V], 0))
+        output["orientation_std"][index] = np.sqrt(np.maximum(diagonal[THETA], 0))
+        output["bg_std"][index] = np.sqrt(np.maximum(diagonal[BG], 0))
+        output["ba_std"][index] = np.sqrt(np.maximum(diagonal[BA], 0))
+        output["log_scale_std"][index] = np.sqrt(max(diagonal[SCALE], 0))
+        output["position_covariance"][index] = covariance[P, P]
+        health = covariance_health(covariance)
+        output["covariance_min_eig"][index] = health["min_eigenvalue"]
+        output["covariance_negative_eigs"][index] = health["negative_eigenvalues"]
         if not np.isfinite(state.p).all() or not np.isfinite(covariance).all():
             raise FloatingPointError(f"{method}: расходимость на отсчёте {index}")
+        output["step_s"][index] = time.perf_counter() - step_started
 
+    counts["vo_outside_after"] = int(np.sum(vo_time > times[-1])) if len(vo_time) else 0
+
+    accepted_events = [event for event in visual_events if event["accepted"]]
+    dropout_events = []
+    for start, end in config.dropout_intervals:
+        absolute_start = float(times[0] + start)
+        absolute_end = float(times[0] + end)
+        candidates = vo_time[
+            (vo_time >= absolute_start - 1e-9) & (vo_time <= absolute_end + 1e-9)
+        ]
+        before = [event["vo_timestamp"] for event in accepted_events if event["vo_timestamp"] < absolute_start]
+        after = [event for event in accepted_events if event["vo_timestamp"] > absolute_end]
+        first_update = next(
+            (event for event in visual_events if event["vo_timestamp"] > absolute_end), None
+        )
+        dropout_events.append({
+            "start_relative_s": float(start),
+            "end_relative_s": float(end),
+            "start_timestamp": absolute_start,
+            "end_timestamp": absolute_end,
+            "candidates": int(len(candidates)),
+            "last_accepted_before": max(before) if before else None,
+            "first_accepted_after": after[0]["vo_timestamp"] if after else None,
+            "first_nis_after": after[0]["NIS"] if after else None,
+            "first_accepted_flag_after": after[0]["accepted"] if after else None,
+            "first_update_after": first_update,
+        })
+
+    source_gaps = [
+        {
+            "start_vo_timestamp": float(vo_time[index - 1]),
+            "end_vo_timestamp": float(vo_time[index]),
+            "duration_s": float(vo_time[index] - vo_time[index - 1]),
+        }
+        for index in range(1, len(vo_time))
+        if vo_time[index] - vo_time[index - 1] > config.vo_gap_threshold_s
+    ]
+    total_cpu = time.perf_counter() - cpu_started
     output["orientation_nis"] = np.asarray(orientation_nis)
-    output["orientation_nis_timestamp"] = times[:: config.orientation_stride].copy()
-    output["orientation_nis_accepted"] = np.asarray(
-        orientation_accepted_history, dtype=bool
-    )
-    output["vo_nis"] = np.asarray(vo_nis)
-    output["vo_nis_timestamp"] = np.asarray(vo_update_times)
-    output["vo_nis_accepted"] = np.asarray(vo_accepted_history, dtype=bool)
+    output["vo_nis"] = np.asarray(visual_nis)
+    output["orientation_nis_timestamp"] = np.array([event["timestamp"] for event in orientation_events])
+    output["vo_nis_timestamp"] = np.array([event["imu_timestamp"] for event in visual_events])
+    output["orientation_nis_accepted"] = np.array([event["accepted"] for event in orientation_events], dtype=bool)
+    output["vo_nis_accepted"] = np.array([event["accepted"] for event in visual_events], dtype=bool)
+    output["orientation_events"] = orientation_events
+    output["visual_events"] = visual_events
     output["diagnostics"] = {
         "method": method,
-        "imu_samples": count,
-        "orientation_updates": orientation_updates,
-        "orientation_rejected": orientation_rejected,
-        "vo_updates": vo_updates,
-        "vo_rejected": vo_rejected,
-        "orientation_nis_median": float(np.median(orientation_nis)),
-        "vo_nis_median": float(np.median(vo_nis)),
+        "scenario": config.scenario,
+        "imu_samples": len(times),
+        "initialization": initialization,
+        "counts": counts,
         "final_scale": float(output["scale"][-1, 0]),
-        "mount_roll_deg": config.mount_roll_deg,
-        "mount_pitch_deg": config.mount_pitch_deg,
-        "scale_parameterization": config.scale_parameterization,
+        "final_log_scale": float(output["log_scale"][-1, 0]),
         "final_accel_bias": output["ba"][-1].tolist(),
+        "final_gyro_bias": output["bg"][-1].tolist(),
+        "scale_clamp_events": clamp_events,
+        "time_events": time_events,
+        "dropout_events": dropout_events,
+        "source_vo_gaps": source_gaps,
+        "ukf_regularization_events": transform.events if transform else [],
+        "covariance_min_eigenvalue": float(output["covariance_min_eig"][-1, 0]),
+        "covariance_negative_eigenvalues": int(output["covariance_negative_eigs"][-1, 0]),
+        "scale_information": {
+            "matrix": information_matrix,
+            "events": scale_information_events,
+            "conditional": conditional_scale_information(information_matrix)[0],
+            "rank": conditional_scale_information(information_matrix)[1],
+            "condition": conditional_scale_information(information_matrix)[2],
+            "accepted_updates": len(scale_information_events),
+            "small_information": bool(
+                conditional_scale_information(information_matrix)[0] < 1e-6
+            ) if scale_information_events else True,
+        },
+        "cpu_total_s": float(total_cpu),
+        "sequence_duration_s": float(times[-1] - times[0]),
+        "real_time_factor_sequence_over_cpu": float((times[-1] - times[0]) / total_cpu),
+        "config": config,
     }
     return output
 
 
 def save_filter_csv(result, path):
-    """Сохраняет оценки на исходной частоте IMU без ресемплинга."""
+    """Сохраняет состояние и логарифм масштаба без ресемплинга."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    header = "timestamp tx ty tz qx qy qz qw vx vy vz bgx bgy bgz bax bay baz scale"
-    rows = np.column_stack(
-        (
-            result["timestamp"],
-            result["p"],
-            result["q"],
-            result["v"],
-            result["bg"],
-            result["ba"],
-            result["scale"],
-        )
+    header = (
+        "timestamp tx ty tz qx qy qz qw vx vy vz bgx bgy bgz bax bay baz "
+        "log_scale scale position_std_x position_std_y position_std_z log_scale_std"
     )
+    rows = np.column_stack((
+        result["timestamp"], result["p"], result["q"], result["v"],
+        result["bg"], result["ba"], result["log_scale"], result["scale"],
+        result["position_std"], result["log_scale_std"],
+    ))
     np.savetxt(path, rows, header=header, comments="", fmt="%.12g")
 
 
-# -----//----- 6. Независимая проверка по ГНСС (только после фильтра) -----//-----
 def interpolate_samples(times, values, query):
-    return np.column_stack(
-        [
-            np.interp(query, times, values[:, column])
-            for column in range(values.shape[1])
-        ]
-    )
-
-
-def evaluate_against_gnss(result, gnss):
-    """ATE/RPE после SE(3)-выравнивания yaw+translation, без масштабирования."""
-    gt_times = gnss["timestamp"]
-    mask = (gt_times >= result["timestamp"][0]) & (gt_times <= result["timestamp"][-1])
-    gt_times = gt_times[mask]
-    gt = np.column_stack([gnss[name][mask] for name in ("east", "north", "up")])
-    estimated = interpolate_samples(result["timestamp"], result["p"], gt_times)
-
-    source = estimated[:, :2] - estimated[:, :2].mean(axis=0)
-    target = gt[:, :2] - gt[:, :2].mean(axis=0)
-    u, _, vt = np.linalg.svd(target.T @ source)
-    rotation2 = u @ vt
-    if np.linalg.det(rotation2) < 0:
-        u[:, -1] *= -1
-        rotation2 = u @ vt
-    aligned_xy = source @ rotation2.T + gt[:, :2].mean(axis=0)
-    aligned = np.column_stack(
-        (aligned_xy, estimated[:, 2] + np.mean(gt[:, 2] - estimated[:, 2]))
-    )
-    errors = aligned - gt
-    ate_rmse = float(np.sqrt(np.mean(np.sum(errors**2, axis=1))))
-    ate_median = float(np.median(np.linalg.norm(errors, axis=1)))
-
-    step = 10  # ГНСС около 10 Гц: приращение примерно за 1 с.
-    estimated_delta = aligned[step:] - aligned[:-step]
-    gt_delta = gt[step:] - gt[:-step]
-    rpe = np.linalg.norm(estimated_delta - gt_delta, axis=1)
-    return (
-        {
-            "count": int(len(gt_times)),
-            "ATE_RMSE_m": ate_rmse,
-            "ATE_median_m": ate_median,
-            "RPE_1s_median_m": float(np.median(rpe)),
-            "RPE_1s_RMSE_m": float(np.sqrt(np.mean(rpe**2))),
-            "final_error_m": float(np.linalg.norm(errors[-1])),
-        },
-        gt_times,
-        gt,
-        aligned,
-        errors,
-    )
-
-
-def evaluate_similarity_against_gnss(result, gnss):
-    """Оценивает форму после одного Sim(3); это не абсолютная метрическая ATE."""
-    mask = (gnss["timestamp"] >= result["timestamp"][0]) & (
-        gnss["timestamp"] <= result["timestamp"][-1]
-    )
-    times = gnss["timestamp"][mask]
-    reference = np.column_stack([gnss[name][mask] for name in ("east", "north", "up")])
-    estimated = interpolate_samples(result["timestamp"], result["p"], times)
-
-    # Umeyama: один глобальный масштаб, поворот и перенос для всей последовательности.
-    source_mean = estimated.mean(axis=0)
-    reference_mean = reference.mean(axis=0)
-    source_centered = estimated - source_mean
-    reference_centered = reference - reference_mean
-    u, singular, vt = np.linalg.svd(reference_centered.T @ source_centered / len(times))
-    correction = np.eye(3)
-    if np.linalg.det(u @ vt) < 0:
-        correction[-1, -1] = -1
-    rotation = u @ correction @ vt
-    scale = (
-        len(times) * np.sum(singular * np.diag(correction)) / np.sum(source_centered**2)
-    )
-    translation = reference_mean - scale * rotation @ source_mean
-    aligned = (scale * rotation @ estimated.T).T + translation
-    errors = aligned - reference
-    step = 10
-    estimated_delta = aligned[step:] - aligned[:-step]
-    reference_delta = reference[step:] - reference[:-step]
-    rpe = np.linalg.norm(estimated_delta - reference_delta, axis=1)
-    return (
-        {
-            "count": int(len(times)),
-            "ATE_RMSE_m": float(np.sqrt(np.mean(np.sum(errors**2, axis=1)))),
-            "ATE_median_m": float(np.median(np.linalg.norm(errors, axis=1))),
-            "RPE_1s_median_m": float(np.median(rpe)),
-            "RPE_1s_RMSE_m": float(np.sqrt(np.mean(rpe**2))),
-            "final_error_m": float(np.linalg.norm(errors[-1])),
-            "sim3_scale": float(scale),
-        },
-        times,
-        reference,
-        aligned,
-        errors,
-    )
+    return np.column_stack([
+        np.interp(query, times, values[:, column]) for column in range(values.shape[1])
+    ])
