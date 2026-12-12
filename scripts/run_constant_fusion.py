@@ -71,7 +71,7 @@ def main():
         description="ESKF/UKF с ограничением квадрата скорости для ORB и DSO"
     )
     parser.add_argument(
-        "--speeds", type=float, nargs="+", default=[34.0, 35.0],
+        "--speeds", type=float, nargs="+", default=[35.0],
         help="Скорости в км/ч",
     )
     args = parser.parse_args()

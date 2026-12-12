@@ -41,9 +41,9 @@ METHODS = ["ORB", "DSO"]
 FILTERS = ["ESKF", "UKF"]
 MODES = ["position", "increment", "position_increment"]
 MODE_LABELS = {
-    "position": "p",
-    "increment": "ΔR",
-    "position_increment": "p + ΔR",
+    "position": "p + R",
+    "increment": "Δp + R",
+    "position_increment": "p + Δp + R",
 }
 COLORS = {
     "ORB_ESKF": "#d62728",
@@ -159,9 +159,8 @@ def constant_speed_report(skip_vo_run=False):
 
     for method in METHODS:
         if not skip_vo_run:
-            run_notebook(method, 34.0, force=True)
             run_notebook(method, 35.0, force=True)
-        for speed in [34.0, 35.0]:
+        for speed in [35.0]:
             source_dir = ROOT / "results" / "VO" / "speed_sweep" / f"{method}_speed_{speed:g}"
             matrix = matrix_log(source_dir, method)
             copy_logs(source_dir, directory / f"{method}_speed_{speed:g}", method)
@@ -209,16 +208,15 @@ def constant_speed_report(skip_vo_run=False):
 
     for method in METHODS:
         figure, axis = plt.subplots(figsize=(12, 8))
-        for speed, color in [(34.0, "#1f77b4"), (35.0, "#d62728")]:
-            estimated, reference = evaluations[(method, speed)]
-            axis.plot(
-                estimated[:, 0], estimated[:, 1], color=color, linewidth=1.4,
-                label=f"{speed:g} км/ч",
-            )
-            axis.plot(
-                reference[:, 0], reference[:, 1], "--", color=GNSS_COLOR, linewidth=2,
-                label="ГНСС 1" if speed == 34.0 else "_nolegend_",
-            )
+        estimated, reference = evaluations[(method, 35.0)]
+        axis.plot(
+            estimated[:, 0], estimated[:, 1], color="#d62728", linewidth=1.4,
+            label="35 км/ч",
+        )
+        axis.plot(
+            reference[:, 0], reference[:, 1], "--", color=GNSS_COLOR, linewidth=2,
+            label="ГНСС 1",
+        )
         axis.scatter(reference[0, 0], reference[0, 1], color="black", s=40)
         axis.set(
             xlabel="Восток ENU, м", ylabel="Север ENU, м",
@@ -234,7 +232,7 @@ def constant_speed_report(skip_vo_run=False):
 
     return {
         "id": "03", "scenario": "VO_constant_speed", "directory": directory.name,
-        "type": "VO_speed_comparison", "speeds_kmh": [34.0, 35.0],
+        "type": "VO_speed_comparison", "speeds_kmh": [35.0],
         "separate_figures": ["constant_speed_orb.png", "constant_speed_dso.png"],
     }
 
@@ -310,7 +308,9 @@ def run_filter_case(
         calibration_status=initialization["calibration_status"],
         use_vo_updates=mode in ("position", "position_increment"),
         use_vo_increment_updates=mode in ("increment", "position_increment"),
-        use_vo_orientation_updates=False,
+        # Во всех основных сценариях ориентация корректируется непосредственно матрицей R.
+        use_vo_orientation_updates=True,
+        use_vo_rotation_increment_updates=False,
         constant_speed_mps=constant_speed_mps,
         scenario=scenario,
     )
@@ -434,7 +434,7 @@ def plot_all_cases(manifest, metric_rows):
 
 def main():
     parser = argparse.ArgumentParser(description="Единый отчёт: 15 журналов VO и ESKF/UKF")
-    parser.add_argument("--skip-vo-run", action="store_true", help="Не запускать VO при 34 км/ч повторно")
+    parser.add_argument("--skip-vo-run", action="store_true", help="Не запускать VO при 35 км/ч повторно")
     parser.add_argument("--force", action="store_true", help="Удалить прежний каталог trajectory_report")
     args = parser.parse_args()
     if args.force and REPORT_DIR.exists():

@@ -223,6 +223,8 @@ class FilterConfig:
     use_orientation_updates: bool = True
     use_vo_updates: bool = True
     use_vo_increment_updates: bool = False
+    # Дополнительный канал ΔR→гироскоп отключён: основная модель использует прямую коррекцию по R.
+    use_vo_rotation_increment_updates: bool = False
     vo_translation_increment_std: float = 1.0
     vo_rotation_increment_std: float = 0.05
     vo_increment_nis_gate: float = 30.0
@@ -244,6 +246,7 @@ class FilterConfig:
     R_WV: np.ndarray = dataclass_field(default_factory=lambda: np.eye(3))
     t_WV: np.ndarray = dataclass_field(default_factory=lambda: np.zeros(3))
     t_BC: np.ndarray = dataclass_field(default_factory=lambda: np.zeros(3))
+    R_BC: np.ndarray = dataclass_field(default_factory=lambda: np.eye(3))
     calibration_status: str = "unverified_zero_map_and_lever_assumptions"
     time_policy: str = "skip_duplicates"
     max_imu_dt: float = 0.1
@@ -487,7 +490,7 @@ def vo_rotation_series(vo):
 
 
 def visual_relative_rotations(vo, rotation_wv):
-    """Преобразует относительные повороты VO в начальную систему фильтра."""
+    """Формирует матрицы R для прямой ориентационной коррекции без перехода к ΔR/Δt."""
     vo = np.asarray(vo, dtype=float)
     if len(vo) == 0:
         return np.empty((0, 3, 3))
@@ -496,8 +499,11 @@ def visual_relative_rotations(vo, rotation_wv):
     return rotation_wv @ relative @ rotation_wv.T
 
 
-def visual_pose_increments(vo, rotation_wv, imu_times, imu_gyro, time_shift=0.0):
-    """Преобразует Δp и ΔR в средние скорости и сопоставляет гироскоп интервала."""
+def visual_pose_increments(
+    vo, rotation_wv, imu_times, imu_gyro, time_shift=0.0,
+    include_rotation=False, rotation_bc=None,
+):
+    """Вычисляет Δp/Δt; дополнительный канал ΔR включается только явно."""
     vo = np.asarray(vo, dtype=float)
     if len(vo) < 2:
         return {
@@ -505,7 +511,6 @@ def visual_pose_increments(vo, rotation_wv, imu_times, imu_gyro, time_shift=0.0)
             "translation": np.empty((0, 3)), "rotation": np.empty((0, 3)),
             "gyro": np.empty((0, 3)),
         }
-    rotations = vo_rotation_series(vo)
     start_time = vo[:-1, 0] + time_shift
     end_time = vo[1:, 0] + time_shift
     dt = end_time - start_time
@@ -513,16 +518,22 @@ def visual_pose_increments(vo, rotation_wv, imu_times, imu_gyro, time_shift=0.0)
         raise ValueError("Метки VO должны строго возрастать")
 
     translation = np.diff(vo[:, 1:4], axis=0) @ rotation_wv.T / dt[:, None]
-    rotation = np.array([
-        rotation_wv @ rotation_log(rotations[index - 1].T @ rotations[index])
-        for index in range(1, len(vo))
-    ]) / dt[:, None]
-    gyro = np.array([
-        np.mean(imu_gyro[(imu_times > start) & (imu_times <= end)], axis=0)
-        if np.any((imu_times > start) & (imu_times <= end))
-        else imu_gyro[np.argmin(np.abs(imu_times - end))]
-        for start, end in zip(start_time, end_time)
-    ])
+    rotation = np.empty((0, 3))
+    gyro = np.empty((0, 3))
+    if include_rotation:
+        if rotation_bc is None:
+            raise ValueError("Для канала ΔR требуется матрица R_BC камера→кузов")
+        rotations = vo_rotation_series(vo)
+        rotation = np.array([
+            rotation_bc @ rotation_log(rotations[index - 1].T @ rotations[index])
+            for index in range(1, len(vo))
+        ]) / dt[:, None]
+        gyro = np.array([
+            np.mean(imu_gyro[(imu_times > start) & (imu_times <= end)], axis=0)
+            if np.any((imu_times > start) & (imu_times <= end))
+            else imu_gyro[np.argmin(np.abs(imu_times - end))]
+            for start, end in zip(start_time, end_time)
+        ])
     return {
         "start_time": start_time, "end_time": end_time, "dt": dt,
         "translation": translation, "rotation": rotation, "gyro": gyro,
@@ -1129,7 +1140,9 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
     vo_position = vo[:, 1:4].copy()
     increments = (
         visual_pose_increments(
-            vo, config.R_WV, times, prepared["gyro"], config.vo_time_shift
+            vo, config.R_WV, times, prepared["gyro"], config.vo_time_shift,
+            include_rotation=config.use_vo_rotation_increment_updates,
+            rotation_bc=config.R_BC,
         )
         if config.use_vo_increment_updates else None
     )
@@ -1151,7 +1164,11 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
         "orientation_accepted": 0, "orientation_rejected": 0,
         "vo_accepted": 0, "vo_rejected": 0, "vo_duplicate": 0,
         "vo_dropout": 0, "vo_outside_before": 0, "vo_outside_after": 0,
-        "vo_skipped_by_flag": len(vo) if not config.use_vo_updates else 0,
+        "vo_skipped_by_flag": len(vo) if not (
+            config.use_vo_updates
+            or config.use_vo_orientation_updates
+            or config.use_vo_increment_updates
+        ) else 0,
         "vo_orientation_accepted": 0, "vo_orientation_rejected": 0,
         "vo_increment_translation_accepted": 0, "vo_increment_translation_rejected": 0,
         "vo_increment_rotation_accepted": 0, "vo_increment_rotation_rejected": 0,
@@ -1379,28 +1396,29 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
                 })
                 increment_elapsed += time.perf_counter() - increment_started
 
-                # Приращение ориентации → средняя угловая скорость и смещение гироскопа.
-                increment_started = time.perf_counter()
-                visual_gyro = increments["rotation"][increment_index]
-                imu_gyro = increments["gyro"][increment_index]
-                if method == "ESKF":
-                    state, covariance, nis, accepted, info = ekf_rotation_increment_update(
-                        state, covariance, visual_gyro, imu_gyro, config
-                    )
-                else:
-                    state, covariance, nis, accepted, info = ukf_rotation_increment_update(
-                        state, covariance, visual_gyro, imu_gyro, config, transform, timestamp
-                    )
-                counts[
-                    "vo_increment_rotation_accepted" if accepted
-                    else "vo_increment_rotation_rejected"
-                ] += 1
-                rotation_increment_nis.append(nis)
-                increment_events.append({
-                    **event_base, "kind": "rotation", "NIS": float(nis),
-                    "accepted": bool(accepted), "gyro_mean": imu_gyro, **info,
-                })
-                increment_elapsed += time.perf_counter() - increment_started
+                if config.use_vo_rotation_increment_updates:
+                    # Дополнительный канал ΔR используется только при явном включении.
+                    increment_started = time.perf_counter()
+                    visual_gyro = increments["rotation"][increment_index]
+                    imu_gyro = increments["gyro"][increment_index]
+                    if method == "ESKF":
+                        state, covariance, nis, accepted, info = ekf_rotation_increment_update(
+                            state, covariance, visual_gyro, imu_gyro, config
+                        )
+                    else:
+                        state, covariance, nis, accepted, info = ukf_rotation_increment_update(
+                            state, covariance, visual_gyro, imu_gyro, config, transform, timestamp
+                        )
+                    counts[
+                        "vo_increment_rotation_accepted" if accepted
+                        else "vo_increment_rotation_rejected"
+                    ] += 1
+                    rotation_increment_nis.append(nis)
+                    increment_events.append({
+                        **event_base, "kind": "rotation", "NIS": float(nis),
+                        "accepted": bool(accepted), "gyro_mean": imu_gyro, **info,
+                    })
+                    increment_elapsed += time.perf_counter() - increment_started
 
             last_candidate_timestamp = vo_timestamp
         output["visual_s"][index] = time.perf_counter() - visual_started

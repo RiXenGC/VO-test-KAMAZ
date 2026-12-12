@@ -35,7 +35,7 @@ from trajectory_metrics import (
 
 ROOT = Path(__file__).resolve().parents[1]
 PREPROCESSING = {"target_rate": 400.0, "cutoff": 7.0, "taps": 101, "window": "Hamming"}
-INITIAL_SPEED_KMH = 32.5
+INITIAL_SPEED_KMH = 35.0
 SCALE_WINDOW_S = 1.5
 ALIGNMENT_WINDOW_S = 10.0
 METHODS = ["ORB_ESKF", "ORB_UKF", "DSO_ESKF", "DSO_UKF"]

@@ -16,7 +16,7 @@ from trajectory_metrics import align_similarity, position_increment_metrics
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SPEEDS = [25.0, 30.0, 35.0, 40.0, 45.0]
+DEFAULT_SPEEDS = [35.0]
 METRICS_DIR = ROOT / "results" / "metrics"
 FIGURES_DIR = METRICS_DIR / "figures"
 COLORS = {
