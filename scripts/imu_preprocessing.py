@@ -2,7 +2,7 @@ from pathlib import Path
 import numpy as np
 
 
-def fir_lowpass_kernel(sample_rate, cutoff=7.0, taps=101):
+def fir_lowpass_kernel(sample_rate, cutoff=8.0, taps=101):
 
     if taps < 3 or taps % 2 == 0:
         raise ValueError("Число коэффициентов FIR должно быть нечётным и не меньше 3")
@@ -15,7 +15,7 @@ def fir_lowpass_kernel(sample_rate, cutoff=7.0, taps=101):
     return kernel / kernel.sum()
 
 
-def lowpass_uniform(values, sample_rate, cutoff=7.0, taps=101):
+def lowpass_uniform(values, sample_rate, cutoff=8.0, taps=101):
     """Выполняет центрированную фильтрацию равномерно дискретных каналов."""
     values = np.asarray(values, dtype=float)
     
@@ -32,7 +32,7 @@ def lowpass_uniform(values, sample_rate, cutoff=7.0, taps=101):
     ])
 
 
-def filter_imu_signals(imu, cutoff=7.0, taps=101, target_rate=400.0):
+def filter_imu_signals(imu, cutoff=8.0, taps=101, target_rate=400.0):
     """Фильтрует гироскоп и акселерометр, не изменяя временные метки."""
     timestamps = imu["timestamp"]
     relative_time = timestamps - timestamps[0]
@@ -76,13 +76,20 @@ def save_numeric_csv(data, path):
         delimiter=",",
         header=",".join(names),
         comments="",
-        fmt="%.12g",
+        fmt="%.17g",
     )
 
 
 def plot_imu_diagnostics(raw_imu, filtered_imu, prepared, cutoff, output_dir):
     """Сохраняет сигнал, спектр и монтажное преобразование БИНС."""
     import matplotlib.pyplot as plt
+
+    plt.rcParams.update({
+        "font.family": "serif",
+        "font.serif": ["Times New Roman", "DejaVu Serif"],
+        "font.size": 20,
+        "axes.titlesize": 24,
+    })
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -91,22 +98,26 @@ def plot_imu_diagnostics(raw_imu, filtered_imu, prepared, cutoff, output_dir):
     sample_rate = 1 / np.median(np.diff(filtered_imu["timestamp"]))
 
     figure, axes = plt.subplots(2, 1, figsize=(16, 10))
-    axes[0].plot(times, raw_imu[channel], linewidth=0.6, label="Исходный сигнал")
-    axes[0].plot(times, filtered_imu[channel], linewidth=1.0, label=f"После ФНЧ {cutoff:g} Гц")
+    axes[0].plot(times, raw_imu[channel], color="black", linewidth=0.8, label="Исходный сигнал")
+    axes[0].plot(times, filtered_imu[channel], color="red", linewidth=1.6, label=f"После ФНЧ {cutoff:g} Гц")
     axes[0].set(xlabel="Время, с", ylabel="Ускорение, м/с²", title="Подавление вибрации")
     axes[0].legend()
 
-    for samples, label in [(raw_imu[channel], "Исходный сигнал"), (filtered_imu[channel], "После ФНЧ")]:
+    for samples, label, color, linewidth in [
+        (raw_imu[channel], "Исходный сигнал", "black", 1.0),
+        (filtered_imu[channel], "После ФНЧ", "red", 1.6),
+    ]:
         frequencies = np.fft.rfftfreq(len(samples), 1 / sample_rate)
         amplitude = np.abs(np.fft.rfft(samples - samples.mean()))
-        axes[1].semilogy(frequencies, amplitude + 1e-12, linewidth=0.8, label=label)
-    axes[1].axvline(cutoff, color="black", linestyle="--", label=f"Срез {cutoff:g} Гц")
+        axes[1].semilogy(frequencies, amplitude + 1e-12, color=color, linewidth=linewidth, label=label)
+    axes[1].axvline(cutoff, color="#555555", linestyle="--", linewidth=1.6, label=f"Срез {cutoff:g} Гц")
     axes[1].set(xlabel="Частота, Гц", ylabel="Амплитуда", title="Амплитудный спектр", xlim=(0, 60), ylim=(1e-3, None))
     axes[1].legend()
     axes[0].set_xlim(0, times[-1])
     axes[1].set_xlim(0, 60)
     for axis in axes:
         axis.grid(alpha=0.25)
+        axis.margins(x=0)
     figure.tight_layout()
     figure.savefig(output_dir / "imu_preprocessing.png", dpi=180, bbox_inches="tight")
     plt.close(figure)
@@ -115,28 +126,36 @@ def plot_imu_diagnostics(raw_imu, filtered_imu, prepared, cutoff, output_dir):
     window = min(400, len(times))
     average = np.ones(window) / window
     trend_time = times[window - 1:]
-    figure, axes = plt.subplots(3, 1, figsize=(16, 12), sharex=True)
+
+    # На движущейся машине удельная сила не равна нулю: f = a - g.
+    figure, axes = plt.subplots(3, 1, figsize=(18, 12), sharex=True)
     for index, axis in enumerate(axes):
-        axis.plot(
-            trend_time,
-            np.convolve(raw_accel[:, index], average, mode="valid"),
-            label="Датчик, тренд 1 с",
-        )
-        axis.plot(
-            trend_time,
-            np.convolve(prepared["accel"][:, index], average, mode="valid"),
-            label="Кузов, тренд 1 с",
-        )
-        axis.axhline(
-            -prepared["gravity"][index], color="black", linestyle="--",
-            label="Ожидаемая удельная сила",
-        )
-        axis.set(ylabel=f"Ось {'xyz'[index]}, м/с²", title=f"Канал {'xyz'[index].upper()}")
+        raw_trend = np.convolve(raw_accel[:, index], average, mode="valid")
+        body_trend = np.convolve(prepared["accel"][:, index], average, mode="valid")
+        axis.plot(trend_time, raw_trend, color="#1f77b4", linewidth=1.8, label="БИНС")
+        axis.plot(trend_time, body_trend, color="#d62728", linewidth=1.8, label="Кузов БКТС")
+        axis.axhline(-prepared["gravity"][index], color="black", linestyle="--", linewidth=1.6)
+        axis.set(ylabel=f"Ось {'xyz'[index]}, м/с²", title=f"Удельная сила, канал {'xyz'[index].upper()}")
         axis.grid(alpha=0.25)
-        axis.legend(fontsize=13)
+        axis.margins(x=0)
+        axis.legend(loc="best")
     axes[-1].set_xlabel("Время, с")
-    for axis in axes:
-        axis.set_xlim(0, times[-1])
     figure.tight_layout()
     figure.savefig(output_dir / "mount_alignment.png", dpi=180, bbox_inches="tight")
+    plt.close(figure)
+
+    # Нулю должен быть близок остаток f + g, а не исходная удельная сила.
+    residual = prepared["accel"] + prepared["gravity"]
+    figure, axes = plt.subplots(3, 1, figsize=(18, 12), sharex=True)
+    for index, axis in enumerate(axes):
+        trend = np.convolve(residual[:, index], average, mode="valid")
+        axis.plot(trend_time, trend, color="#d62728", linewidth=1.8, label="Кузов БКТС: f + g")
+        axis.axhline(0.0, color="black", linestyle="--", linewidth=1.4)
+        axis.set(ylabel=f"Ось {'xyz'[index]}, м/с²", title=f"Ускорение после компенсации тяжести, {'xyz'[index].upper()}")
+        axis.grid(alpha=0.25)
+        axis.margins(x=0)
+        axis.legend(loc="best")
+    axes[-1].set_xlabel("Время, с")
+    figure.tight_layout()
+    figure.savefig(output_dir / "mount_residual.png", dpi=180, bbox_inches="tight")
     plt.close(figure)

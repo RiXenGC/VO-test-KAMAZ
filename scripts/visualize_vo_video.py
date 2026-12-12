@@ -37,6 +37,10 @@ def arguments():
         help="Без динамической маски; использовать результаты ORB_no_sky/DSO_no_sky",
     )
     parser.add_argument("--show", action="store_true", help="Показывать видео на экране")
+    parser.add_argument(
+        "--constant-speed", type=float, default=None,
+        help="Использовать результаты скоростной серии, например 35",
+    )
     parser.add_argument("--fps", type=float, default=10.0)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--end", type=int, default=None)
@@ -45,11 +49,16 @@ def arguments():
     return parser.parse_args()
 
 
-def load_aligned(name, no_sky=False):
+def load_aligned(name, no_sky=False, constant_speed=None):
     """Читает VO и ГНСС после Sim(3) в общем нуле."""
-    
-    suffix = "_no_sky" if no_sky else ""
-    path = ROOT / "results" / "metrics" / f"{name}{suffix}_гнсс_1_aligned.csv"
+    if constant_speed is not None:
+        path = (
+            ROOT / "results" / "metrics" / "speed_sweep"
+            / f"{name}_speed_{constant_speed:g}_gnss1_aligned.csv"
+        )
+    else:
+        suffix = "_no_sky" if no_sky else ""
+        path = ROOT / "results" / "metrics" / f"{name}{suffix}_гнсс_1_aligned.csv"
     data = np.genfromtxt(path, delimiter=",", names=True)
     
     return {
@@ -69,24 +78,26 @@ def text_font(size):
     return ImageFont.truetype(path, size=size)
 
 
-def add_russian_text(canvas, algorithm_names, no_sky=False):
+def add_russian_text(canvas, algorithm_names, no_sky=False, constant_speed=None):
     """Добавляет заголовок, легенду и пояснения к кадру."""
-    
     image = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
     draw = ImageDraw.Draw(image)
-    
-    mask_label = "выкл." if no_sky else "вкл."
-    draw.text((18, 2), f"Маска неба: {mask_label}", font=text_font(17), fill=(0, 0, 0))
-    draw.text((815, 78), "Траектория, м", font=text_font(19), fill=(0, 0, 0))
+
+    if constant_speed is not None:
+        title = f"VO: {constant_speed:g} км/ч; маска неба вкл."
+    else:
+        title = f"Маска неба: {'выкл.' if no_sky else 'вкл.'}"
+    draw.text((18, 2), title, font=text_font(24), fill=(0, 0, 0))
+    draw.text((815, 78), "Траектория, м", font=text_font(24), fill=(0, 0, 0))
 
     x = 820
-    draw.text((x, 478), "ГНСС 1", font=text_font(17), fill=GNSS_COLOR[::-1])
-    
+    draw.text((x, 478), "ГНСС 1", font=text_font(20), fill=GNSS_COLOR[::-1])
+
     for name in algorithm_names:
         color = ALGORITHMS[name][1][::-1]
         label = name if name == "ORB" else "Упрощенная DSO"
         x += 125 if name == "ORB" else 165
-        draw.text((x, 478), label, font=text_font(17), fill=color)
+        draw.text((x, 478), label, font=text_font(20), fill=color)
         
     return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
 
@@ -108,7 +119,7 @@ class TrajectoryPanel:
         upper = points.max(axis=0)
         
         self.center = (lower + upper) / 2
-        span = max(float(np.max(upper - lower)), 1.0) * 1.10
+        span = max(float(np.max(upper - lower)), 1.0)
         
         self.scale = min((width - 65) / span, (height - 75) / span)
 
@@ -152,13 +163,20 @@ class TrajectoryPanel:
 
 def main():
     args = arguments()
+    if args.constant_speed is not None and args.no_sky:
+        raise ValueError("Скоростная серия уже использует динамическую маску")
     if args.no_sky and args.output == ROOT / "results" / "video" / "vo_drive.mp4":
         args.output = ROOT / "results" / "video" / "vo_drive_no_sky.mp4"
+    if args.constant_speed is not None and args.output == ROOT / "results" / "video" / "vo_drive.mp4":
+        args.output = ROOT / "results" / "video" / f"vo_drive_speed_{args.constant_speed:g}.mp4"
 
     algorithm_names = ["ORB", "DSO"] if args.algorithm == "both" else [args.algorithm]
-    
+
     datasets = {
-        name: load_aligned(ALGORITHMS[name][0], no_sky=args.no_sky)
+        name: load_aligned(
+            ALGORITHMS[name][0], no_sky=args.no_sky,
+            constant_speed=args.constant_speed,
+        )
         for name in algorithm_names
     }
     
@@ -210,14 +228,17 @@ def main():
             canvas[20:520, :800] = camera
             canvas[20:520, 800:] = panel
             
-            canvas = add_russian_text(canvas, algorithm_names, no_sky=args.no_sky)
+            canvas = add_russian_text(
+                canvas, algorithm_names, no_sky=args.no_sky,
+                constant_speed=args.constant_speed,
+            )
 
             info = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
             draw = ImageDraw.Draw(info)
             draw.text(
                 (18, 495),
                 f"Кадр {frame_index:04d}   t={timestamp - timestamps[0]:05.1f} с",
-                font=text_font(18),
+                font=text_font(20),
                 fill=(0, 0, 0),
             )
             if errors:
@@ -225,7 +246,7 @@ def main():
                     f"{name}: {'потерян' if value is None else f'{value:.1f} м'}"
                     for name, value in errors.items()
                 )
-                draw.text((815, 450), error_text, font=text_font(16), fill=(0, 0, 0))
+                draw.text((815, 450), error_text, font=text_font(20), fill=(0, 0, 0))
             canvas = cv2.cvtColor(np.asarray(info), cv2.COLOR_RGB2BGR)
 
             writer.write(canvas)

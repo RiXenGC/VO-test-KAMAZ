@@ -195,7 +195,9 @@ def nis_summary(values, heuristic_gate, m=3):
 def runtime_summary(result):
     """Собирает время этапов фильтра без чтения и записи файлов."""
     summary = {}
-    for name in ["predict_s", "orientation_s", "visual_s", "step_s"]:
+    for name in ["predict_s", "orientation_s", "visual_s", "visual_orientation_s", "increment_s", "constant_speed_s", "step_s"]:
+        if name not in result:
+            continue
         values = np.asarray(result[name], dtype=float)
         summary[name] = {
             "mean": float(np.mean(values)),

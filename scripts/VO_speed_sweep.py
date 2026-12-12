@@ -22,6 +22,7 @@ FIGURES_DIR = METRICS_DIR / "figures"
 COLORS = {
     25.0: "#1f77b4",
     30.0: "#2ca02c",
+    34.0: "#17becf",
     35.0: "#9467bd",
     40.0: "#ff7f0e",
     45.0: "#d62728",
@@ -30,7 +31,8 @@ COLORS = {
 plt.rcParams.update({
     "font.family": "serif",
     "font.serif": ["Times New Roman", "DejaVu Serif"],
-    "font.size": 18,
+    "font.size": 20,
+    "axes.titlesize": 24,
 })
 
 
@@ -47,7 +49,7 @@ def arguments():
 
 def run_notebook(method, speed, force=False):
     """Запускает ноутбук в режиме постоянной скорости в отдельную папку."""
-    output_dir = ROOT / "results" / "VO" / f"{method}_speed_{speed:g}"
+    output_dir = ROOT / "results" / "VO" / "speed_sweep" / f"{method}_speed_{speed:g}"
     tum_path = output_dir / f"{method.lower()}_tum.txt"
     summary_path = output_dir / f"{method.lower()}_summary.json"
 
@@ -66,6 +68,8 @@ def run_notebook(method, speed, force=False):
     environment = os.environ.copy()
     environment["VO_MOTION_SCALE_MODE"] = "constant_speed"
     environment["VO_SPEED_KMH"] = str(speed)
+    environment["VO_ENABLE_SKY_MASK"] = "1"
+    environment["VO_RESULTS_ROOT"] = str(ROOT / "results" / "VO" / "speed_sweep")
     environment["MPLBACKEND"] = "Agg"
     print(f"Запуск {notebook.name}: {speed:g} км/ч", flush=True)
     subprocess.run(
@@ -107,7 +111,7 @@ def nearest_pairs(source_times, source_xyz, reference_times, reference_xyz, tole
 
 def evaluate(method, speed, gnss, camera_count):
     """Вычисляет Sim(3) после завершения VO, не возвращая его в алгоритм."""
-    path = ROOT / "results" / "VO" / f"{method}_speed_{speed:g}" / f"{method.lower()}_tum.txt"
+    path = ROOT / "results" / "VO" / "speed_sweep" / f"{method}_speed_{speed:g}" / f"{method.lower()}_tum.txt"
     if not path.is_file():
         raise FileNotFoundError(f"Нет результата: {path}")
     trajectory = np.loadtxt(path)
@@ -128,6 +132,14 @@ def evaluate(method, speed, gnss, camera_count):
         "sim3_rotation": rotation.tolist(),
         "sim3_translation": translation.tolist(),
     })
+    aligned_dir = ROOT / "results" / "metrics" / "speed_sweep"
+    aligned_dir.mkdir(parents=True, exist_ok=True)
+    np.savetxt(
+        aligned_dir / f"{method.lower()}_speed_{speed:g}_gnss1_aligned.csv",
+        np.column_stack((times, aligned, reference_centered)),
+        header="timestamp,aligned_east,aligned_north,aligned_up,gnss_east,gnss_north,gnss_up",
+        comments="", fmt="%.17g", delimiter=",",
+    )
     return metrics, aligned, reference_centered
 
 
@@ -154,7 +166,7 @@ def plot_evaluations(method, evaluations, output_path):
     """Строит полную траекторию без title и с легендой только ГНСС/скорости."""
     FIGURES_DIR.mkdir(parents=True, exist_ok=True)
     figure, axis = plt.subplots(figsize=(13, 8))
-    reference = next(iter(evaluations.values()))[1]
+    reference = next(iter(evaluations.values()))[2]
     for speed, (metrics, aligned, _) in evaluations.items():
         axis.plot(
             aligned[:, 0], aligned[:, 1], color=COLORS[speed], linewidth=1.5,
@@ -165,6 +177,7 @@ def plot_evaluations(method, evaluations, output_path):
     axis.set_xlabel(f"Восток ENU, м ({method})")
     axis.set_ylabel("Север ENU, м")
     axis.axis("equal")
+    axis.margins(x=0)
     axis.grid(alpha=0.25)
     axis.legend()
     figure.tight_layout()
@@ -241,6 +254,7 @@ def main():
             axis.set_xlabel(f"Восток ENU, м ({method})")
             axis.set_ylabel("Север ENU, м")
             axis.axis("equal")
+            axis.margins(x=0)
             axis.grid(alpha=0.25)
             axis.legend()
         figure.tight_layout()

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import json
 from pathlib import Path
 
 import cv2
@@ -20,6 +21,10 @@ COLORS = {
 GNSS_COLOR = (45, 45, 45)
 
 
+def method_color(method):
+    return COLORS[method.removesuffix("_ROTATION_ONLY")]
+
+
 def arguments():
     parser = argparse.ArgumentParser(
         description="Проезд и четыре слабосвязанные оценки: ORB/DSO с ESKF/UKF"
@@ -36,10 +41,10 @@ def arguments():
     return parser.parse_args()
 
 
-def load_results(run_dir):
+def load_results(run_dir, methods):
     """Читает уже вычисленное выравнивание без повторной подгонки масштаба."""
     datasets = {}
-    for method in METHODS:
+    for method in methods:
         path = run_dir / method / "aligned_gnss1.npz"
         if not path.is_file():
             raise FileNotFoundError(f"Нет результата {method}: {path}")
@@ -118,15 +123,15 @@ class TrajectoryPlot:
             if not count:
                 continue
             track = self.project(data["estimated"][:count, :2])
-            cv2.polylines(panel, [track], False, COLORS[method], 2, cv2.LINE_AA)
+            cv2.polylines(panel, [track], False, method_color(method), 2, cv2.LINE_AA)
             if timestamp <= data["time"][-1]:
-                cv2.circle(panel, tuple(track[-1]), 5, COLORS[method], -1, cv2.LINE_AA)
+                cv2.circle(panel, tuple(track[-1]), 5, method_color(method), -1, cv2.LINE_AA)
                 errors[method] = float(np.linalg.norm(
                     data["estimated"][count - 1] - data["reference"][count - 1]
                 ))
             else:
                 cv2.drawMarker(
-                    panel, tuple(track[-1]), COLORS[method], cv2.MARKER_TILTED_CROSS, 12, 2
+                    panel, tuple(track[-1]), method_color(method), cv2.MARKER_TILTED_CROSS, 12, 2
                 )
                 errors[method] = None
 
@@ -134,14 +139,16 @@ class TrajectoryPlot:
         draw = ImageDraw.Draw(image)
         draw.text((12, 8), title, font=font(22 if self.detailed else 18), fill=(20, 20, 20))
         if self.detailed:
-            legend = "ГНСС 1 — чёрный;   " + ";   ".join(methods)
+            legend = "ГНСС 1 — чёрный;   " + ";   ".join(
+                method.removesuffix("_ROTATION_ONLY") for method in methods
+            )
             draw.text((12, 38), legend, font=font(17), fill=(30, 30, 30))
             draw.text((12, self.height - 30), "Восток и север от общего начала, м", font=font(18), fill=(20, 20, 20))
         else:
             method = methods[0]
             error = errors.get(method)
             text = "нет позы" if error is None else f"текущая ошибка: {error:.2f} м"
-            draw.text((12, self.height - 28), text, font=font(17), fill=COLORS[method][::-1])
+            draw.text((12, self.height - 28), text, font=font(17), fill=method_color(method)[::-1])
         return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
 
 
@@ -161,7 +168,14 @@ def main():
     if not status_path.is_file():
         raise FileNotFoundError(f"Расчёт не завершён: отсутствует {status_path}")
 
-    datasets = load_results(run_dir)
+    config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+    methods = tuple(
+        name for name in config["scenario_configs"]
+        if name.endswith("_ROTATION_ONLY")
+    ) or METHODS
+    if len(methods) != 4:
+        raise ValueError("Для видео требуются четыре сценария ORB/DSO с ESKF/UKF")
+    datasets = load_results(run_dir, methods)
     image_paths = sorted((ROOT / "images").glob("*.png"))
     timestamps = np.loadtxt(ROOT / "calib" / "times.txt")
     if len(image_paths) != len(timestamps) or not image_paths:
@@ -171,7 +185,7 @@ def main():
     combined_plot = TrajectoryPlot(datasets, (1090, 495), detailed=True)
     method_plots = {
         method: TrajectoryPlot(datasets, (465, 425), origin_zoom=True)
-        for method in METHODS
+        for method in methods
     }
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -193,14 +207,20 @@ def main():
 
             canvas = np.full((1080, 1920, 3), 248, dtype=np.uint8)
             canvas[55:550, 15:815] = camera
+            if config.get("rotation_only") and config.get("vo_vertical_only"):
+                title = "БИНС + вертикальный поворот VO"
+            elif config.get("rotation_only"):
+                title = "БИНС + только поворот VO"
+            else:
+                title = "Четыре варианта комплексирования"
             canvas[55:550, 820:1910] = combined_plot.render(
-                datasets, timestamp, METHODS, "Четыре варианта комплексирования"
+                datasets, timestamp, methods, title
             )
 
-            for plot_index, method in enumerate(METHODS):
+            for plot_index, method in enumerate(methods):
                 x = 15 + plot_index * 475
                 canvas[610:1035, x:x + 465] = method_plots[method].render(
-                    datasets, timestamp, [method], method
+                    datasets, timestamp, [method], method.removesuffix("_ROTATION_ONLY")
                 )
 
             canvas = put_text(

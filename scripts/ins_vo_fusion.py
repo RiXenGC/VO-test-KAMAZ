@@ -202,6 +202,7 @@ class FilterConfig:
     scale_mode: str = "estimate_log"  # estimate_log или frozen для заранее известного масштаба.
     orientation_std: float = 0.04
     orientation_stride: int = 10
+    orientation_tilt_only: bool = False
     vo_position_std: float = 0.20
     vo_relative_std: float = 0.03
     nis_gate: float = 30.0
@@ -221,6 +222,19 @@ class FilterConfig:
     ukf_kappa: float = 0.0
     use_orientation_updates: bool = True
     use_vo_updates: bool = True
+    use_vo_increment_updates: bool = False
+    vo_translation_increment_std: float = 1.0
+    vo_rotation_increment_std: float = 0.05
+    vo_increment_nis_gate: float = 30.0
+    use_vo_orientation_updates: bool = False
+    vo_orientation_std: float = 0.10
+    vo_orientation_nis_gate: float = 30.0
+    vo_orientation_stride: int = 1
+    vo_orientation_vertical_only: bool = False
+    constant_speed_mps: float | None = None
+    constant_speed_std: float = 1.0
+    constant_speed_stride: int = 40
+    constant_speed_nis_gate: float = 30.0
     initialization_mode: str = "programmatic"
     external_state: State | None = None
     static_window: int = 400
@@ -414,13 +428,134 @@ def orientation_residual(state, measured_rotation):
     return rotation_log(state.R.T @ measured_rotation)
 
 
-def ekf_orientation_update(state, covariance, measured_rotation, config):
-    innovation = orientation_residual(state, measured_rotation)
+def project_imu_tilt(state, vectors, config, vertical_axis):
+    """Убирает курсовую составляющую ориентации БИНС при выбранном режиме."""
+    if not config.orientation_tilt_only:
+        return vectors
+    if vertical_axis is None:
+        raise ValueError("Для наклона БИНС нужна ось гравитации")
+    vertical_axis = np.asarray(vertical_axis, dtype=float)
+    local_axis = state.R.T @ (vertical_axis / np.linalg.norm(vertical_axis))
+    vertical = np.einsum("...i,i->...", vectors, local_axis)[..., None] * local_axis
+    return vectors - vertical
+
+
+def ekf_orientation_update(
+    state, covariance, measured_rotation, config, vertical_axis=None
+):
+    innovation = project_imu_tilt(
+        state, orientation_residual(state, measured_rotation), config, vertical_axis
+    )
     H = np.zeros((3, ERROR_SIZE))
     H[:, THETA] = np.eye(3)
+    if config.orientation_tilt_only:
+        local_axis = state.R.T @ (vertical_axis / np.linalg.norm(vertical_axis))
+        H[:, THETA] -= np.outer(local_axis, local_axis)
     R = np.eye(3) * config.orientation_std**2
     return kalman_update(
         state, covariance, innovation, H, R, config.orientation_nis_gate, config
+    )
+
+
+def ekf_constant_speed_update(state, covariance, config):
+    """Ограничение квадрата скорости без навязывания её направления."""
+    speed_squared = float(state.v @ state.v)
+    if config.constant_speed_mps is None:
+        raise ValueError("Не задана скорость для скалярного ограничения")
+    H = np.zeros((1, ERROR_SIZE))
+    H[0, V] = 2.0 * state.v
+    innovation = np.array([config.constant_speed_mps**2 - speed_squared])
+    return kalman_update(
+        state, covariance, innovation, H,
+        np.array([[config.constant_speed_std**2]]),
+        config.constant_speed_nis_gate, config,
+    )
+
+
+def vo_rotation_series(vo):
+    """Возвращает матрицы из прямого VO-экспорта; старый TUM поддерживается для тестов."""
+    vo = np.asarray(vo, dtype=float)
+    if vo.ndim != 2 or vo.shape[1] not in (8, 13):
+        raise ValueError("Ожидается N×13 с матрицей R или legacy N×8 TUM")
+    if vo.shape[1] == 13:
+        rotations = vo[:, 4:13].reshape(-1, 3, 3)
+    else:
+        rotations = quat_to_rotation(vo[:, 4:8])
+    if not np.isfinite(rotations).all():
+        raise ValueError("Матрица ориентации VO содержит NaN/Inf")
+    return rotations
+
+
+def visual_relative_rotations(vo, rotation_wv):
+    """Преобразует относительные повороты VO в начальную систему фильтра."""
+    vo = np.asarray(vo, dtype=float)
+    if len(vo) == 0:
+        return np.empty((0, 3, 3))
+    rotations = vo_rotation_series(vo)
+    relative = rotations @ rotations[0].T
+    return rotation_wv @ relative @ rotation_wv.T
+
+
+def visual_pose_increments(vo, rotation_wv, imu_times, imu_gyro, time_shift=0.0):
+    """Преобразует Δp и ΔR в средние скорости и сопоставляет гироскоп интервала."""
+    vo = np.asarray(vo, dtype=float)
+    if len(vo) < 2:
+        return {
+            "start_time": np.array([]), "end_time": np.array([]), "dt": np.array([]),
+            "translation": np.empty((0, 3)), "rotation": np.empty((0, 3)),
+            "gyro": np.empty((0, 3)),
+        }
+    rotations = vo_rotation_series(vo)
+    start_time = vo[:-1, 0] + time_shift
+    end_time = vo[1:, 0] + time_shift
+    dt = end_time - start_time
+    if np.any(dt <= 0):
+        raise ValueError("Метки VO должны строго возрастать")
+
+    translation = np.diff(vo[:, 1:4], axis=0) @ rotation_wv.T / dt[:, None]
+    rotation = np.array([
+        rotation_wv @ rotation_log(rotations[index - 1].T @ rotations[index])
+        for index in range(1, len(vo))
+    ]) / dt[:, None]
+    gyro = np.array([
+        np.mean(imu_gyro[(imu_times > start) & (imu_times <= end)], axis=0)
+        if np.any((imu_times > start) & (imu_times <= end))
+        else imu_gyro[np.argmin(np.abs(imu_times - end))]
+        for start, end in zip(start_time, end_time)
+    ])
+    return {
+        "start_time": start_time, "end_time": end_time, "dt": dt,
+        "translation": translation, "rotation": rotation, "gyro": gyro,
+    }
+
+
+def project_visual_rotation(state, vectors, config, vertical_axis):
+    """Оставляет при необходимости только поворот вокруг начальной вертикали."""
+    if not config.vo_orientation_vertical_only:
+        return vectors
+    if vertical_axis is None:
+        raise ValueError("Для вертикальной составляющей VO нужна ось гравитации")
+    vertical_axis = np.asarray(vertical_axis, dtype=float)
+    local_axis = state.R.T @ (vertical_axis / np.linalg.norm(vertical_axis))
+    return np.einsum("...i,i->...", vectors, local_axis)[..., None] * local_axis
+
+
+def ekf_visual_orientation_update(
+    state, covariance, measured_rotation, config, vertical_axis=None
+):
+    """Коррекция относительной визуальной ориентации с отдельным NIS."""
+    innovation = project_visual_rotation(
+        state, orientation_residual(state, measured_rotation), config, vertical_axis
+    )
+    H = np.zeros((3, ERROR_SIZE))
+    H[:, THETA] = np.eye(3)
+    if config.vo_orientation_vertical_only:
+        local_axis = state.R.T @ (vertical_axis / np.linalg.norm(vertical_axis))
+        H[:, THETA] = np.outer(local_axis, local_axis)
+    measurement_covariance = np.eye(3) * config.vo_orientation_std**2
+    return kalman_update(
+        state, covariance, innovation, H, measurement_covariance,
+        config.vo_orientation_nis_gate, config,
     )
 
 
@@ -470,6 +605,36 @@ def ekf_visual_update(state, covariance, raw_vo_position, config):
     h, H = visual_measurement(state, raw_vo_position, config)
     innovation = -h
     return kalman_update(state, covariance, innovation, H, vo_noise(state, config), config.nis_gate, config)
+
+
+def translation_increment_measurement(state, visual_velocity, config):
+    """Модель средней линейной скорости из приращения положения VO."""
+    predicted_visual = scale_from_state(state) * visual_velocity
+    H = np.zeros((3, ERROR_SIZE))
+    H[:, V] = np.eye(3)
+    H[:, SCALE] = -predicted_visual
+    return state.v - predicted_visual, H
+
+
+def ekf_translation_increment_update(state, covariance, visual_velocity, config):
+    h, H = translation_increment_measurement(state, visual_velocity, config)
+    return kalman_update(
+        state, covariance, -h, H,
+        np.eye(3) * config.vo_translation_increment_std**2,
+        config.vo_increment_nis_gate, config,
+    )
+
+
+def ekf_rotation_increment_update(state, covariance, visual_gyro, imu_gyro, config):
+    """Коррекция смещения гироскопа по угловой скорости из ΔR."""
+    innovation = visual_gyro - (imu_gyro - state.bg)
+    H = np.zeros((3, ERROR_SIZE))
+    H[:, BG] = np.eye(3)
+    return kalman_update(
+        state, covariance, innovation, H,
+        np.eye(3) * config.vo_rotation_increment_std**2,
+        config.vo_increment_nis_gate, config,
+    )
 
 
 class UnscentedTransform:
@@ -575,15 +740,40 @@ def ukf_measurement_update(
     return corrected, safe_covariance(covariance), nis, True, info
 
 
-def ukf_orientation_update(state, covariance, measured_rotation, config, transform, timestamp):
+def ukf_orientation_update(
+    state, covariance, measured_rotation, config, transform, timestamp, vertical_axis=None
+):
     errors = transform.points(covariance, "orientation", timestamp)
     rotations = np.array([state.R @ rotation_exp(error[THETA]) for error in errors])
     predicted = np.array([rotation_log(state.R.T @ rotation) for rotation in rotations])
-    measurement = rotation_log(state.R.T @ measured_rotation)
+    predicted = project_imu_tilt(state, predicted, config, vertical_axis)
+    measurement = project_imu_tilt(
+        state, rotation_log(state.R.T @ measured_rotation), config, vertical_axis
+    )
     return ukf_measurement_update(
         state, covariance, predicted, measurement,
         np.eye(3) * config.orientation_std**2, transform,
         config.orientation_nis_gate, errors, config,
+    )
+
+
+def ukf_constant_speed_update(state, covariance, config, transform, timestamp):
+    """Сигма-точечное ограничение квадрата скорости."""
+    if config.constant_speed_mps is None:
+        raise ValueError("Не задана скорость для скалярного ограничения")
+    errors = transform.points(covariance, "constant_speed", timestamp)
+    predicted = np.array([
+        [
+            apply_error(state, error, config=config)[0].v
+            @ apply_error(state, error, config=config)[0].v
+            - config.constant_speed_mps**2
+        ]
+        for error in errors
+    ])
+    return ukf_measurement_update(
+        state, covariance, predicted, np.zeros(1),
+        np.array([[config.constant_speed_std**2]]), transform,
+        config.constant_speed_nis_gate, errors, config,
     )
 
 
@@ -596,6 +786,55 @@ def ukf_visual_update(state, covariance, raw_vo_position, config, transform, tim
     return ukf_measurement_update(
         state, covariance, predicted, np.zeros(3), vo_noise(state, config),
         transform, config.nis_gate, errors, config,
+    )
+
+
+def ukf_translation_increment_update(
+    state, covariance, visual_velocity, config, transform, timestamp
+):
+    errors = transform.points(covariance, "translation_increment", timestamp)
+    predicted = np.array([
+        translation_increment_measurement(
+            apply_error(state, error, config=config)[0], visual_velocity, config
+        )[0]
+        for error in errors
+    ])
+    return ukf_measurement_update(
+        state, covariance, predicted, np.zeros(3),
+        np.eye(3) * config.vo_translation_increment_std**2,
+        transform, config.vo_increment_nis_gate, errors, config,
+    )
+
+
+def ukf_rotation_increment_update(
+    state, covariance, visual_gyro, imu_gyro, config, transform, timestamp
+):
+    errors = transform.points(covariance, "rotation_increment", timestamp)
+    predicted = np.array([
+        imu_gyro - apply_error(state, error, config=config)[0].bg for error in errors
+    ])
+    return ukf_measurement_update(
+        state, covariance, predicted, visual_gyro,
+        np.eye(3) * config.vo_rotation_increment_std**2,
+        transform, config.vo_increment_nis_gate, errors, config,
+    )
+
+
+def ukf_visual_orientation_update(
+    state, covariance, measured_rotation, config, transform, timestamp, vertical_axis=None
+):
+    """Сигма-точечная коррекция относительной визуальной ориентации."""
+    errors = transform.points(covariance, "visual_orientation", timestamp)
+    rotations = np.array([state.R @ rotation_exp(error[THETA]) for error in errors])
+    predicted = np.array([rotation_log(state.R.T @ rotation) for rotation in rotations])
+    predicted = project_visual_rotation(state, predicted, config, vertical_axis)
+    measurement = project_visual_rotation(
+        state, orientation_residual(state, measured_rotation), config, vertical_axis
+    )
+    return ukf_measurement_update(
+        state, covariance, predicted, measurement,
+        np.eye(3) * config.vo_orientation_std**2, transform,
+        config.vo_orientation_nis_gate, errors, config,
     )
 
 
@@ -690,8 +929,8 @@ def initialize_filter(prepared, config):
 def speed_scale_initialization(vo, speed_mps, window_s=1.5):
     """Оценивает начальный масштаб по заданной скорости и начальному пути VO."""
     vo = np.asarray(vo, dtype=float)
-    if vo.ndim != 2 or vo.shape[1] != 8 or len(vo) < 3:
-        raise ValueError("Для инициализации масштаба нужны не менее трёх поз TUM")
+    if vo.ndim != 2 or vo.shape[1] not in (8, 13) or len(vo) < 3:
+        raise ValueError("Для инициализации масштаба нужны не менее трёх поз VO")
     if not np.isfinite(speed_mps) or speed_mps <= 0:
         raise ValueError("Начальная скорость должна быть положительной")
 
@@ -733,8 +972,8 @@ def motion_map_alignment(
 ):
     """Согласует карту по движению, а знак нормали — по поворотам БИНС без ГНСС."""
     vo = np.asarray(vo, dtype=float)
-    if vo.ndim != 2 or vo.shape[1] != 8 or len(vo) < 10:
-        raise ValueError("Для согласования карты нужны не менее десяти поз TUM")
+    if vo.ndim != 2 or vo.shape[1] not in (8, 13) or len(vo) < 10:
+        raise ValueError("Для согласования карты нужны не менее десяти поз VO")
 
     selected = vo[vo[:, 0] <= vo[0, 0] + window_s + 1e-9]
     if len(selected) < 10:
@@ -767,7 +1006,7 @@ def motion_map_alignment(
         right,
     )
     time_offsets = np.abs(times[nearest] - selected[:, 0])
-    visual_rotations = quat_to_rotation(selected[:, 4:8])
+    visual_rotations = vo_rotation_series(selected)
     initial_visual_rotation = visual_rotations[0]
 
     candidates = []
@@ -845,6 +1084,9 @@ def empty_output(count, times):
             "ba_std": 3, "log_scale_std": 1, "covariance_min_eig": 1,
             "covariance_negative_eigs": 1, "position_covariance": (3, 3),
             "predict_s": 1, "orientation_s": 1, "visual_s": 1, "step_s": 1,
+            "visual_orientation_s": 1,
+            "increment_s": 1,
+            "constant_speed_s": 1,
             "vo_age": 1,
         }.items()
     }
@@ -858,22 +1100,39 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
     method = "ESKF" if method.upper() == "EKF" else method.upper()
     if method not in ("ESKF", "UKF"):
         raise ValueError("method должен быть ESKF или UKF")
+    if config.use_vo_orientation_updates and (
+        config.vo_orientation_std <= 0 or config.vo_orientation_stride < 1
+    ):
+        raise ValueError("Некорректные шум или шаг визуальной ориентации")
 
     times = np.asarray(imu["timestamp"], dtype=float)
     if len(times) == 0 or not np.isfinite(times).all():
         raise ValueError("Пустые или нечисленные метки IMU")
     prepared = prepare_imu(imu, config)
+    vertical_axis = -prepared["gravity"] / np.linalg.norm(prepared["gravity"])
     state, covariance, initialization = initialize_filter(prepared, config)
     transform = UnscentedTransform(config) if method == "UKF" else None
     output = empty_output(len(times), times)
 
     if vo is None:
-        vo = np.empty((0, 8))
-    vo = np.asarray(vo, dtype=float).reshape(-1, 8)
+        vo = np.empty((0, 13))
+    vo = np.asarray(vo, dtype=float)
+    if vo.ndim != 2 or vo.shape[1] not in (8, 13):
+        raise ValueError("VO должен иметь N×13 с матрицей R или legacy N×8 TUM")
+    vo_relative_rotation = (
+        visual_relative_rotations(vo, config.R_WV)
+        if config.use_vo_orientation_updates else np.empty((0, 3, 3))
+    )
     rng = np.random.default_rng(config.random_seed)
     vo_original_time = vo[:, 0].copy()
     vo_time = vo_original_time + config.vo_time_shift
     vo_position = vo[:, 1:4].copy()
+    increments = (
+        visual_pose_increments(
+            vo, config.R_WV, times, prepared["gyro"], config.vo_time_shift
+        )
+        if config.use_vo_increment_updates else None
+    )
     if config.vo_extra_std > 0 and len(vo_position):
         vo_position += rng.normal(0.0, config.vo_extra_std, vo_position.shape)
     if config.vo_outlier_amplitude and len(vo_position):
@@ -893,11 +1152,20 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
         "vo_accepted": 0, "vo_rejected": 0, "vo_duplicate": 0,
         "vo_dropout": 0, "vo_outside_before": 0, "vo_outside_after": 0,
         "vo_skipped_by_flag": len(vo) if not config.use_vo_updates else 0,
+        "vo_orientation_accepted": 0, "vo_orientation_rejected": 0,
+        "vo_increment_translation_accepted": 0, "vo_increment_translation_rejected": 0,
+        "vo_increment_rotation_accepted": 0, "vo_increment_rotation_rejected": 0,
+        "constant_speed_accepted": 0, "constant_speed_rejected": 0,
     }
     orientation_events, visual_events, clamp_events, time_events = [], [], [], []
+    visual_orientation_events = []
+    increment_events = []
+    constant_speed_events = []
     information_matrix = np.zeros((ERROR_SIZE, ERROR_SIZE))
     scale_information_events = []
-    orientation_nis, visual_nis = [], []
+    orientation_nis, visual_nis, visual_orientation_nis = [], [], []
+    translation_increment_nis, rotation_increment_nis = [], []
+    constant_speed_nis = []
     last_candidate_timestamp = None
     last_accepted_vo_timestamp = None
     cpu_started = time.perf_counter()
@@ -933,12 +1201,12 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
         if config.use_orientation_updates and index % config.orientation_stride == 0:
             if method == "ESKF":
                 state, covariance, nis, accepted, info = ekf_orientation_update(
-                    state, covariance, prepared["relative_rotations"][index], config,
+                    state, covariance, prepared["relative_rotations"][index], config, vertical_axis,
                 )
             else:
                 state, covariance, nis, accepted, info = ukf_orientation_update(
                     state, covariance, prepared["relative_rotations"][index], config,
-                    transform, timestamp,
+                    transform, timestamp, vertical_axis,
                 )
             counts["orientation_accepted" if accepted else "orientation_rejected"] += 1
             orientation_nis.append(nis)
@@ -948,7 +1216,30 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
             })
         output["orientation_s"][index] = time.perf_counter() - orientation_started
 
+        constant_speed_started = time.perf_counter()
+        if (
+            config.constant_speed_mps is not None
+            and index % config.constant_speed_stride == 0
+        ):
+            if method == "ESKF":
+                state, covariance, nis, accepted, info = ekf_constant_speed_update(
+                    state, covariance, config
+                )
+            else:
+                state, covariance, nis, accepted, info = ukf_constant_speed_update(
+                    state, covariance, config, transform, timestamp
+                )
+            counts["constant_speed_accepted" if accepted else "constant_speed_rejected"] += 1
+            constant_speed_nis.append(nis)
+            constant_speed_events.append({
+                "timestamp": float(timestamp), "imu_index": index,
+                "NIS": float(nis), "accepted": bool(accepted), **info,
+            })
+        output["constant_speed_s"][index] = time.perf_counter() - constant_speed_started
+
         visual_started = time.perf_counter()
+        visual_orientation_elapsed = 0.0
+        increment_elapsed = 0.0
         while vo_index < len(vo) and vo_time[vo_index] <= timestamp:
             current_vo_index = vo_index
             vo_index += 1
@@ -956,7 +1247,11 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
             if vo_timestamp < times[0]:
                 counts["vo_outside_before"] += 1
                 continue
-            if not config.use_vo_updates:
+            if (
+                not config.use_vo_updates
+                and not config.use_vo_orientation_updates
+                and not config.use_vo_increment_updates
+            ):
                 continue
             if in_dropout(vo_timestamp):
                 counts["vo_dropout"] += 1
@@ -968,49 +1263,149 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
             if not np.isfinite(raw).all():
                 counts["vo_rejected"] += 1
                 continue
-            if method == "ESKF":
-                state, covariance, nis, accepted, info = ekf_visual_update(state, covariance, raw, config)
-            else:
-                state, covariance, nis, accepted, info = ukf_visual_update(
-                    state, covariance, raw, config, transform, timestamp,
-                )
-            counts["vo_accepted" if accepted else "vo_rejected"] += 1
-            if accepted:
-                last_accepted_vo_timestamp = vo_timestamp
-            if accepted and config.scale_mode != "frozen":
-                information = visual_information(state, raw, config)
-                information_matrix += information
-                scale_information_events.append({
+
+            if config.use_vo_updates:
+                if method == "ESKF":
+                    state, covariance, nis, accepted, info = ekf_visual_update(state, covariance, raw, config)
+                else:
+                    state, covariance, nis, accepted, info = ukf_visual_update(
+                        state, covariance, raw, config, transform, timestamp,
+                    )
+                counts["vo_accepted" if accepted else "vo_rejected"] += 1
+                if accepted:
+                    last_accepted_vo_timestamp = vo_timestamp
+                if accepted and config.scale_mode != "frozen":
+                    information = visual_information(state, raw, config)
+                    information_matrix += information
+                    scale_information_events.append({
+                        "vo_timestamp": vo_timestamp,
+                        "imu_timestamp": float(timestamp),
+                        "raw_position_norm": float(np.linalg.norm(raw)),
+                        "information_log_scale": float(information[SCALE, SCALE]),
+                    })
+                visual_nis.append(nis)
+                offset = float(timestamp - vo_timestamp)
+                event = {
                     "vo_timestamp": vo_timestamp,
+                    "source_vo_timestamp": float(vo_original_time[current_vo_index]),
                     "imu_timestamp": float(timestamp),
-                    "raw_position_norm": float(np.linalg.norm(raw)),
-                    "information_log_scale": float(information[SCALE, SCALE]),
+                    "time_offset": offset,
+                    "vo_index": current_vo_index,
+                    "imu_index": index,
+                    "NIS": float(nis), "accepted": bool(accepted),
+                    "sync_position_bound": float(np.linalg.norm(state.v) * abs(offset)),
+                    "sync_lever_bound": float(
+                        np.linalg.norm(prepared["gyro"][index] - state.bg)
+                        * abs(offset) * np.linalg.norm(config.t_BC)
+                    ),
+                    **info,
+                }
+                visual_events.append(event)
+                if info["scale_clamped"]:
+                    clamp_events.append({
+                        "vo_timestamp": vo_timestamp, "imu_timestamp": float(timestamp),
+                        "log_scale": float(state.log_scale),
+                    })
+
+            if (
+                config.use_vo_orientation_updates
+                and current_vo_index % config.vo_orientation_stride == 0
+            ):
+                visual_orientation_started = time.perf_counter()
+                measured_rotation = vo_relative_rotation[current_vo_index]
+                if method == "ESKF":
+                    state, covariance, nis, accepted, info = ekf_visual_orientation_update(
+                        state, covariance, measured_rotation, config, vertical_axis
+                    )
+                else:
+                    state, covariance, nis, accepted, info = ukf_visual_orientation_update(
+                        state, covariance, measured_rotation, config, transform, timestamp, vertical_axis
+                    )
+                counts["vo_orientation_accepted" if accepted else "vo_orientation_rejected"] += 1
+                visual_orientation_nis.append(nis)
+                offset = float(timestamp - vo_timestamp)
+                visual_orientation_events.append({
+                    "vo_timestamp": vo_timestamp,
+                    "source_vo_timestamp": float(vo_original_time[current_vo_index]),
+                    "imu_timestamp": float(timestamp),
+                    "time_offset": offset,
+                    "vo_index": current_vo_index,
+                    "imu_index": index,
+                    "NIS": float(nis), "accepted": bool(accepted),
+                    "sync_position_bound": float(np.linalg.norm(state.v) * abs(offset)),
+                    "sync_lever_bound": float(
+                        np.linalg.norm(prepared["gyro"][index] - state.bg)
+                        * abs(offset) * np.linalg.norm(config.t_BC)
+                    ),
+                    **info,
                 })
-            visual_nis.append(nis)
-            offset = float(timestamp - vo_timestamp)
-            event = {
-                "vo_timestamp": vo_timestamp,
-                "source_vo_timestamp": float(vo_original_time[current_vo_index]),
-                "imu_timestamp": float(timestamp),
-                "time_offset": offset,
-                "vo_index": current_vo_index,
-                "imu_index": index,
-                "NIS": float(nis), "accepted": bool(accepted),
-                "sync_position_bound": float(np.linalg.norm(state.v) * abs(offset)),
-                "sync_lever_bound": float(
-                    np.linalg.norm(prepared["gyro"][index] - state.bg)
-                    * abs(offset) * np.linalg.norm(config.t_BC)
-                ),
-                **info,
-            }
-            visual_events.append(event)
-            if info["scale_clamped"]:
-                clamp_events.append({
-                    "vo_timestamp": vo_timestamp, "imu_timestamp": float(timestamp),
-                    "log_scale": float(state.log_scale),
+                visual_orientation_elapsed += time.perf_counter() - visual_orientation_started
+
+            if config.use_vo_increment_updates and current_vo_index > 0:
+                increment_index = current_vo_index - 1
+                offset = float(timestamp - vo_timestamp)
+                event_base = {
+                    "vo_start_timestamp": float(increments["start_time"][increment_index]),
+                    "vo_timestamp": vo_timestamp,
+                    "source_vo_timestamp": float(vo_original_time[current_vo_index]),
+                    "imu_timestamp": float(timestamp),
+                    "time_offset": offset,
+                    "vo_index": current_vo_index,
+                    "imu_index": index,
+                    "dt": float(increments["dt"][increment_index]),
+                }
+
+                # Приращение положения → средняя линейная скорость и масштаб.
+                increment_started = time.perf_counter()
+                visual_velocity = increments["translation"][increment_index]
+                if method == "ESKF":
+                    state, covariance, nis, accepted, info = ekf_translation_increment_update(
+                        state, covariance, visual_velocity, config
+                    )
+                else:
+                    state, covariance, nis, accepted, info = ukf_translation_increment_update(
+                        state, covariance, visual_velocity, config, transform, timestamp
+                    )
+                counts[
+                    "vo_increment_translation_accepted" if accepted
+                    else "vo_increment_translation_rejected"
+                ] += 1
+                translation_increment_nis.append(nis)
+                if accepted:
+                    last_accepted_vo_timestamp = vo_timestamp
+                increment_events.append({
+                    **event_base, "kind": "translation", "NIS": float(nis),
+                    "accepted": bool(accepted), **info,
                 })
+                increment_elapsed += time.perf_counter() - increment_started
+
+                # Приращение ориентации → средняя угловая скорость и смещение гироскопа.
+                increment_started = time.perf_counter()
+                visual_gyro = increments["rotation"][increment_index]
+                imu_gyro = increments["gyro"][increment_index]
+                if method == "ESKF":
+                    state, covariance, nis, accepted, info = ekf_rotation_increment_update(
+                        state, covariance, visual_gyro, imu_gyro, config
+                    )
+                else:
+                    state, covariance, nis, accepted, info = ukf_rotation_increment_update(
+                        state, covariance, visual_gyro, imu_gyro, config, transform, timestamp
+                    )
+                counts[
+                    "vo_increment_rotation_accepted" if accepted
+                    else "vo_increment_rotation_rejected"
+                ] += 1
+                rotation_increment_nis.append(nis)
+                increment_events.append({
+                    **event_base, "kind": "rotation", "NIS": float(nis),
+                    "accepted": bool(accepted), "gyro_mean": imu_gyro, **info,
+                })
+                increment_elapsed += time.perf_counter() - increment_started
+
             last_candidate_timestamp = vo_timestamp
         output["visual_s"][index] = time.perf_counter() - visual_started
+        output["visual_orientation_s"][index] = visual_orientation_elapsed
+        output["increment_s"][index] = increment_elapsed
 
         output["p"][index] = state.p
         output["v"][index] = state.v
@@ -1078,12 +1473,43 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
     total_cpu = time.perf_counter() - cpu_started
     output["orientation_nis"] = np.asarray(orientation_nis)
     output["vo_nis"] = np.asarray(visual_nis)
+    output["vo_orientation_nis"] = np.asarray(visual_orientation_nis)
     output["orientation_nis_timestamp"] = np.array([event["timestamp"] for event in orientation_events])
     output["vo_nis_timestamp"] = np.array([event["imu_timestamp"] for event in visual_events])
+    output["vo_orientation_nis_timestamp"] = np.array([
+        event["imu_timestamp"] for event in visual_orientation_events
+    ])
     output["orientation_nis_accepted"] = np.array([event["accepted"] for event in orientation_events], dtype=bool)
     output["vo_nis_accepted"] = np.array([event["accepted"] for event in visual_events], dtype=bool)
+    output["vo_orientation_nis_accepted"] = np.array([
+        event["accepted"] for event in visual_orientation_events
+    ], dtype=bool)
     output["orientation_events"] = orientation_events
     output["visual_events"] = visual_events
+    output["visual_orientation_events"] = visual_orientation_events
+    output["increment_events"] = increment_events
+    output["constant_speed_events"] = constant_speed_events
+    output["constant_speed_nis"] = np.asarray(constant_speed_nis)
+    output["constant_speed_nis_timestamp"] = np.array([
+        event["timestamp"] for event in constant_speed_events
+    ])
+    output["constant_speed_nis_accepted"] = np.array([
+        event["accepted"] for event in constant_speed_events
+    ], dtype=bool)
+    output["vo_increment_translation_nis"] = np.asarray(translation_increment_nis)
+    output["vo_increment_rotation_nis"] = np.asarray(rotation_increment_nis)
+    output["vo_increment_translation_nis_timestamp"] = np.array([
+        event["imu_timestamp"] for event in increment_events if event["kind"] == "translation"
+    ])
+    output["vo_increment_rotation_nis_timestamp"] = np.array([
+        event["imu_timestamp"] for event in increment_events if event["kind"] == "rotation"
+    ])
+    output["vo_increment_translation_nis_accepted"] = np.array([
+        event["accepted"] for event in increment_events if event["kind"] == "translation"
+    ], dtype=bool)
+    output["vo_increment_rotation_nis_accepted"] = np.array([
+        event["accepted"] for event in increment_events if event["kind"] == "rotation"
+    ], dtype=bool)
     output["diagnostics"] = {
         "method": method,
         "scenario": config.scenario,
@@ -1133,7 +1559,7 @@ def save_filter_csv(result, path):
         result["bg"], result["ba"], result["log_scale"], result["scale"],
         result["position_std"], result["log_scale_std"],
     ))
-    np.savetxt(path, rows, header=header, comments="", fmt="%.12g")
+    np.savetxt(path, rows, header=header, comments="", fmt="%.17g")
 
 
 def interpolate_samples(times, values, query):

@@ -39,6 +39,7 @@ INITIAL_SPEED_KMH = 32.5
 SCALE_WINDOW_S = 1.5
 ALIGNMENT_WINDOW_S = 10.0
 METHODS = ["ORB_ESKF", "ORB_UKF", "DSO_ESKF", "DSO_UKF"]
+ROTATION_METHODS = [f"{method}_ROTATION_ONLY" for method in METHODS]
 COLORS = {
     "ORB_ESKF": "#d62728",
     "ORB_UKF": "#ff7f0e",
@@ -69,7 +70,8 @@ plt.rcParams.update({
     "figure.figsize": (16, 8),
     "font.family": "serif",
     "font.serif": ["Times New Roman", "DejaVu Serif"],
-    "font.size": 18,
+    "font.size": 20,
+    "axes.titlesize": 24,
 })
 
 
@@ -97,17 +99,18 @@ def save_json(path, value):
 
 def save_events(path, events):
     fields = [
-        "vo_timestamp", "source_vo_timestamp", "imu_timestamp", "time_offset",
-        "vo_index", "imu_index", "timestamp", "NIS", "accepted", "delta_norm",
+        "kind", "vo_start_timestamp", "vo_timestamp", "source_vo_timestamp",
+        "imu_timestamp", "time_offset", "dt", "vo_index", "imu_index", "timestamp",
+        "NIS", "accepted", "delta_norm",
         "delta_theta_norm", "scale_clamped", "log_scale_before", "log_scale_after",
         "reset", "large_update", "sync_position_bound", "sync_lever_bound",
     ]
     with Path(path).open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields + ["innovation", "S_diag", "R_diag"])
+        writer = csv.DictWriter(stream, fieldnames=fields + ["innovation", "S_diag", "R_diag", "gyro_mean"])
         writer.writeheader()
         for event in events:
             row = {key: event.get(key, "") for key in fields}
-            for key in ["innovation", "S_diag", "R_diag"]:
+            for key in ["innovation", "S_diag", "R_diag", "gyro_mean"]:
                 row[key] = json.dumps(json_safe(event.get(key, [])), ensure_ascii=False)
             writer.writerow(row)
 
@@ -172,7 +175,9 @@ def metric_row(scenario, gnss_name, evaluation):
     return row
 
 
-def scenario_names(include_degradation):
+def scenario_names(include_degradation, rotation_only=False):
+    if rotation_only:
+        return ["INS_ONLY", "INS_ORIENTATION", *ROTATION_METHODS]
     names = ["INS_ONLY", "INS_ORIENTATION", *METHODS]
     if include_degradation:
         names += [f"DSO_{method}_{effect}" for effect in DEGRADATIONS for method in ["ESKF", "UKF"]]
@@ -186,15 +191,35 @@ class FusionExperiment:
         include_degradation=False,
         initial_speed_kmh=INITIAL_SPEED_KMH,
         use_motion_alignment=True,
+        use_vo_rotation=False,
+        vo_orientation_std=0.10,
+        rotation_only=False,
+        vo_vertical_only=False,
+        imu_tilt_only=False,
+        output_dir=None,
     ):
         if initial_speed_kmh <= 0:
             raise ValueError("Начальная скорость должна быть положительной")
+        if vo_orientation_std <= 0:
+            raise ValueError("Среднеквадратическая ошибка ориентации VO должна быть положительной")
+        if rotation_only and include_degradation:
+            raise ValueError("Деградационные сценарии не относятся к режиму только поворота")
         self.run_id = run_id or datetime.now().strftime("run_%Y%m%d_%H%M%S")
-        self.directory = ROOT / "results" / "fusion" / self.run_id
+        self.directory = Path(output_dir) if output_dir is not None else ROOT / "results" / "fusion" / self.run_id
         self.directory.mkdir(parents=True, exist_ok=True)
         self.include_degradation = include_degradation
         self.initial_speed_kmh = float(initial_speed_kmh)
         self.use_motion_alignment = bool(use_motion_alignment)
+        self.use_vo_rotation = bool(use_vo_rotation)
+        self.vo_orientation_std = float(vo_orientation_std)
+        self.rotation_only = bool(rotation_only)
+        self.vo_vertical_only = bool(vo_vertical_only)
+        self.imu_tilt_only = bool(imu_tilt_only)
+        self.methods = ROTATION_METHODS if self.rotation_only else METHODS
+        self.colors = {
+            scenario: COLORS[scenario.removesuffix("_ROTATION_ONLY")]
+            for scenario in self.methods
+        }
         self.results = {}
         self.evaluations = {}
         self.metric_rows = []
@@ -210,7 +235,7 @@ class FusionExperiment:
         }
         self.gnss = {
             name: np.genfromtxt(ROOT / "results" / "GNSS" / f"gnss_{suffix}.csv", delimiter=",", names=True)
-            for name, suffix in [("ГНСС 1", "one"), ("ГНСС 2", "two")]
+            for name, suffix in [("ГНСС 1", "one")]
         }
 
     def preprocess_imu(self):
@@ -234,6 +259,9 @@ class FusionExperiment:
             mount_z_deg=0.5,
             initialization_mode="programmatic",
             visual_model="aligned_position_no_lever",
+            vo_orientation_std=self.vo_orientation_std,
+            vo_orientation_vertical_only=self.vo_vertical_only,
+            orientation_tilt_only=self.imu_tilt_only,
             time_policy="skip_duplicates",
         )
 
@@ -290,9 +318,29 @@ class FusionExperiment:
         method = "ESKF"
 
         if scenario == "INS_ONLY":
-            config = replace(config, use_orientation_updates=False, use_vo_updates=False)
+            config = replace(
+                config,
+                use_orientation_updates=False,
+                use_vo_updates=False,
+                use_vo_orientation_updates=False,
+            )
         elif scenario == "INS_ORIENTATION":
-            config = replace(config, use_vo_updates=False)
+            config = replace(
+                config, use_vo_updates=False, use_vo_orientation_updates=False
+            )
+        elif scenario in ROTATION_METHODS:
+            vo_name, method = scenario.split("_")[:2]
+            vo = self.vo[vo_name]
+            initialization = self.visual_initialization[vo_name]
+            config = replace(
+                config,
+                R_WV=initialization["R_WV"].copy(),
+                calibration_status=initialization["calibration_status"],
+                use_vo_updates=False,
+                use_vo_orientation_updates=initialization["alignment"]["quality_pass"],
+                scale_mode="estimate_log",
+                initial_log_scale=0.0,
+            )
         else:
             parts = scenario.split("_")
             if len(parts) < 2 or parts[0] not in self.vo or parts[1] not in ("ESKF", "UKF"):
@@ -310,6 +358,9 @@ class FusionExperiment:
                 R_WV=initialization["R_WV"].copy(),
                 t_WV=initialization["t_WV"].copy(),
                 calibration_status=initialization["calibration_status"],
+                use_vo_orientation_updates=(
+                    self.use_vo_rotation and initialization["alignment"]["quality_pass"]
+                ),
                 **DEGRADATIONS.get(effect, {}),
             )
 
@@ -323,12 +374,15 @@ class FusionExperiment:
         scenario_dir.mkdir(parents=True, exist_ok=True)
         arrays = {
             key: value for key, value in result.items()
-            if key not in ["diagnostics", "orientation_events", "visual_events"]
+            if key not in ["diagnostics", "orientation_events", "visual_events", "visual_orientation_events", "increment_events", "constant_speed_events"]
         }
         np.savez_compressed(scenario_dir / "state.npz", **arrays)
         save_filter_csv(result, scenario_dir / "state.csv")
         save_events(scenario_dir / "orientation_events.csv", result["orientation_events"])
         save_events(scenario_dir / "visual_events.csv", result["visual_events"])
+        save_events(scenario_dir / "visual_orientation_events.csv", result["visual_orientation_events"])
+        save_events(scenario_dir / "increment_events.csv", result["increment_events"])
+        save_events(scenario_dir / "constant_speed_events.csv", result["constant_speed_events"])
         save_json(scenario_dir / "diagnostics.json", result["diagnostics"])
         save_json(scenario_dir / "config.json", asdict(config))
 
@@ -360,6 +414,12 @@ class FusionExperiment:
             "preprocessing": PREPROCESSING,
             "initial_speed_kmh": self.initial_speed_kmh,
             "use_motion_alignment": self.use_motion_alignment,
+            "use_vo_rotation": self.use_vo_rotation,
+            "rotation_only": self.rotation_only,
+            "vo_vertical_only": self.vo_vertical_only,
+            "imu_tilt_only": self.imu_tilt_only,
+            "vo_position_used": not self.rotation_only,
+            "vo_orientation_std": self.vo_orientation_std,
             "scale_window_s": SCALE_WINDOW_S,
             "alignment_window_s": ALIGNMENT_WINDOW_S,
             "vo_variants": VO_VARIANTS,
@@ -388,7 +448,23 @@ class FusionExperiment:
             summary[scenario] = {
                 "counts": diagnostics["counts"],
                 "vo_nis": nis_summary(result["vo_nis"], 30.0),
-                "orientation_nis": nis_summary(result["orientation_nis"], 1e4),
+                "orientation_nis": nis_summary(
+                    result["orientation_nis"], 1e4,
+                    m=2 if diagnostics["config"].orientation_tilt_only else 3,
+                ),
+                "vo_orientation_nis": nis_summary(
+                    result["vo_orientation_nis"], 30.0,
+                    m=1 if diagnostics["config"].vo_orientation_vertical_only else 3,
+                ),
+                "vo_increment_translation_nis": nis_summary(
+                    result["vo_increment_translation_nis"], 30.0
+                ),
+                "vo_increment_rotation_nis": nis_summary(
+                    result["vo_increment_rotation_nis"], 30.0
+                ),
+                "constant_speed_nis": nis_summary(
+                    result["constant_speed_nis"], 30.0, m=1
+                ),
                 "runtime": runtime_summary(result),
                 "final_scale": diagnostics["final_scale"],
                 "scale_clamp_events": len(diagnostics["scale_clamp_events"]),
@@ -401,7 +477,7 @@ class FusionExperiment:
 
     def method_grid(self, filename, draw, figsize=(18, 11), sharex=False, time_axis=False):
         figure, axes = plt.subplots(2, 2, figsize=figsize, sharex=sharex)
-        for axis, scenario in zip(axes.flat, METHODS):
+        for axis, scenario in zip(axes.flat, self.methods):
             draw(axis, scenario, self.results[scenario], self.evaluations[(scenario, "ГНСС 1")])
             if time_axis:
                 axis.set_xlim(0, axis.dataLim.xmax)
@@ -415,9 +491,9 @@ class FusionExperiment:
 
         def trajectories(axis, scenario, result, evaluation):
             axis.plot(evaluation["reference"][:, 0], evaluation["reference"][:, 1], "--", color=GNSS_COLOR, label="ГНСС 1")
-            axis.plot(evaluation["aligned"][:, 0], evaluation["aligned"][:, 1], color=COLORS[scenario], label=scenario)
+            axis.plot(evaluation["aligned"][:, 0], evaluation["aligned"][:, 1], color=self.colors[scenario], label=scenario)
             axis.set(xlabel="Восток, м", ylabel="Север, м", title=scenario)
-            axis.axis("equal")
+            axis.axis("equal"); axis.margins(x=0)
             axis.legend()
 
         self.method_grid("trajectories.png", trajectories, figsize=(18, 13))
@@ -427,7 +503,7 @@ class FusionExperiment:
             reference = evaluation["reference"] - origin
             estimated = evaluation["aligned"] - origin
             axis.plot(reference[:, 0], reference[:, 1], "--", color=GNSS_COLOR, label="ГНСС 1")
-            axis.plot(estimated[:, 0], estimated[:, 1], color=COLORS[scenario], label=scenario)
+            axis.plot(estimated[:, 0], estimated[:, 1], color=self.colors[scenario], label=scenario)
             axis.scatter(0, 0, color="black", s=40)
             axis.set(xlabel="Восток от начала, м", ylabel="Север от начала, м", title=scenario)
             axis.set_aspect("equal", adjustable="box")
@@ -438,7 +514,7 @@ class FusionExperiment:
         self.method_grid("trajectory_start.png", trajectories_start, figsize=(18, 13))
 
         def errors(axis, scenario, result, evaluation):
-            axis.plot(evaluation["time"] - time_zero, np.linalg.norm(evaluation["errors"], axis=1), color=COLORS[scenario])
+            axis.plot(evaluation["time"] - time_zero, np.linalg.norm(evaluation["errors"], axis=1), color=self.colors[scenario])
             axis.set(xlabel="Время, с", ylabel="Ошибка позиции, м", title=scenario)
 
         self.method_grid("position_errors.png", errors, sharex=True, time_axis=True)
@@ -447,15 +523,15 @@ class FusionExperiment:
             times = result["timestamp"] - time_zero
             log_scale = result["log_scale"][:, 0]
             std = result["log_scale_std"][:, 0]
-            axis.plot(times, log_scale, color=COLORS[scenario], label="λ = log(s)")
-            axis.fill_between(times, log_scale - std, log_scale + std, alpha=0.2, color=COLORS[scenario], label="λ ± σ_λ")
+            axis.plot(times, log_scale, color=self.colors[scenario], label="λ = log(s)")
+            axis.fill_between(times, log_scale - std, log_scale + std, alpha=0.2, color=self.colors[scenario], label="λ ± σ_λ")
             axis.set(xlabel="Время, с", ylabel="λ", title=f"{scenario}; s={result['scale'][-1, 0]:.3g}")
             axis.legend()
 
         self.method_grid("scale_estimates.png", scale, sharex=True, time_axis=True)
 
         def nees(axis, scenario, result, evaluation):
-            axis.plot(evaluation["time"] - time_zero, evaluation["nees_values"], color=COLORS[scenario])
+            axis.plot(evaluation["time"] - time_zero, evaluation["nees_values"], color=self.colors[scenario])
             axis.axhline(evaluation["nees"]["NEES_threshold"], color="black", linestyle="--", label="χ²(3), 95%")
             axis.set(xlabel="Время, с", ylabel="NEES позиции", title=scenario)
             axis.legend()
@@ -471,18 +547,31 @@ class FusionExperiment:
 
         self.method_grid("accel_biases.png", biases, sharex=True, time_axis=True)
 
-        figure, axes = plt.subplots(1, 2, figsize=(18, 7), sharex=True)
-        for scenario in METHODS:
+        figure, axes = plt.subplots(1, 3, figsize=(21, 7), sharex=True)
+        channels = [
+            ("vo", 30.0, "Положение VO", 7.8147),
+            (
+                "orientation", 1e4,
+                "Наклон БИНС" if self.imu_tilt_only else "Ориентация БИНС",
+                5.9915 if self.imu_tilt_only else 7.8147,
+            ),
+            (
+                "vo_orientation", 30.0,
+                "Поворот VO вокруг вертикали" if self.vo_vertical_only else "Относительная ориентация VO",
+                3.8415 if self.vo_vertical_only else 7.8147,
+            ),
+        ]
+        for scenario in self.methods:
             result = self.results[scenario]
-            for axis, prefix, gate in [(axes[0], "vo", 30.0), (axes[1], "orientation", 1e4)]:
+            for axis, (prefix, gate, title, chi_threshold) in zip(axes, channels):
                 times = result[f"{prefix}_nis_timestamp"] - time_zero
                 values = result[f"{prefix}_nis"]
                 accepted = result[f"{prefix}_nis_accepted"]
-                axis.semilogy(times[accepted], np.maximum(values[accepted], 1e-8), ".", color=COLORS[scenario], alpha=0.3)
-                axis.semilogy(times[~accepted], np.maximum(values[~accepted], 1e-8), "x", color=COLORS[scenario], alpha=0.7)
+                axis.semilogy(times[accepted], np.maximum(values[accepted], 1e-8), ".", color=self.colors[scenario], alpha=0.3)
+                axis.semilogy(times[~accepted], np.maximum(values[~accepted], 1e-8), "x", color=self.colors[scenario], alpha=0.7)
                 axis.axhline(gate, color="black", linestyle="--")
-                axis.axhline(7.8147, color="#555555", linestyle=":")
-                axis.set(xlabel="Время, с", ylabel="NIS", title="VO" if prefix == "vo" else "Ориентация")
+                axis.axhline(chi_threshold, color="#555555", linestyle=":")
+                axis.set(xlabel="Время, с", ylabel="NIS", title=title)
                 axis.grid(alpha=0.25)
         for axis in axes:
             axis.set_xlim(0, self.imu["timestamp"][-1] - time_zero)
@@ -491,12 +580,12 @@ class FusionExperiment:
         plt.close(figure)
 
         figure, axis = plt.subplots(figsize=(15, 7))
-        means = [np.mean(self.results[name]["step_s"]) * 1000 for name in METHODS]
-        p95 = [np.percentile(self.results[name]["step_s"], 95) * 1000 for name in METHODS]
-        x = np.arange(len(METHODS))
+        means = [np.mean(self.results[name]["step_s"]) * 1000 for name in self.methods]
+        p95 = [np.percentile(self.results[name]["step_s"], 95) * 1000 for name in self.methods]
+        x = np.arange(len(self.methods))
         axis.bar(x - 0.18, means, width=0.36, label="Среднее")
         axis.bar(x + 0.18, p95, width=0.36, label="p95")
-        axis.set_xticks(x, METHODS)
+        axis.set_xticks(x, self.methods)
         axis.set(ylabel="Время шага, мс", title="Вычислительная стоимость", yscale="log")
         axis.grid(axis="y", alpha=0.25)
         axis.legend()
@@ -566,7 +655,7 @@ class FusionExperiment:
         if any(self.directory.iterdir()):
             raise FileExistsError(f"Каталог {self.directory} не пуст. Выберите новый --run-id")
         self.load_inputs()
-        for scenario in scenario_names(self.include_degradation):
+        for scenario in scenario_names(self.include_degradation, self.rotation_only):
             self.run_scenario(scenario)
         return self.finalize_report()
 
@@ -576,11 +665,36 @@ def main():
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--speed", type=float, default=INITIAL_SPEED_KMH, help="Начальная скорость, км/ч")
     parser.add_argument("--degradation", action="store_true")
+    parser.add_argument(
+        "--vo-rotation", action="store_true",
+        help="Дополнительно использовать относительную ориентацию TUM",
+    )
+    parser.add_argument(
+        "--vo-rotation-std", type=float, default=0.10,
+        help="Среднеквадратическая ошибка визуальной ориентации, рад",
+    )
+    parser.add_argument(
+        "--rotation-only", action="store_true",
+        help="Использовать БИНС и только поворот VO, без положения и масштаба VO",
+    )
+    parser.add_argument(
+        "--vo-vertical-only", action="store_true",
+        help="Из поворота VO использовать только составляющую вокруг вертикали",
+    )
+    parser.add_argument(
+        "--imu-tilt-only", action="store_true",
+        help="Из ориентации БИНС использовать только крен и тангаж",
+    )
     args = parser.parse_args()
     FusionExperiment(
         args.run_id,
         include_degradation=args.degradation,
         initial_speed_kmh=args.speed,
+        use_vo_rotation=args.vo_rotation or args.rotation_only,
+        vo_orientation_std=args.vo_rotation_std,
+        rotation_only=args.rotation_only,
+        vo_vertical_only=args.vo_vertical_only,
+        imu_tilt_only=args.imu_tilt_only,
     ).run()
 
 
