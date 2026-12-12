@@ -1,11 +1,13 @@
 # folders
+src/
+calib/
 tests/
 images/
 one_minute/
 calib/GNSS/
 scripts/experiments/
 results/metrics/DSO_improved/
-results/VO/ORB_constant_speed
+results/VO/speed_sweep
 results/VO/ORB_no_sky_constant_speed
 
 # Special files
