@@ -93,16 +93,21 @@ def prepare_data():
     assert orthogonality.max() < 1e-6
     assert np.allclose(np.linalg.det(rotations), 1.0, atol=1e-6)
 
-    tum = np.loadtxt(ROOT / "results" / "VO" / "ORB" / "orb_tum.txt")
-    center_error = float(np.max(np.abs(tum[:, 1:4] - positions)))
-    assert center_error < 1e-6
+    matrix_text = np.loadtxt(
+        ROOT / "results" / "VO" / "ORB" / "orb_matrix.txt", skiprows=1,
+    )
+    assert matrix_text.shape == (len(times), 13)
+    position_error = float(np.max(np.abs(matrix_text[:, 1:4] - positions)))
+    rotation_error = float(np.max(np.abs(matrix_text[:, 4:13].reshape(-1, 3, 3) - rotations)))
+    assert position_error < 1e-6 and rotation_error < 1e-6
     save_json(OUTPUT_DIR / "input_validation.json", {
         "orientation_input": "Прямой матричный экспорт ORB",
         "vo_samples": len(times),
         "vo_duration_s": float(times[-1] - times[0]),
         "vo_strictly_increasing": True,
         "max_rotation_orthogonality_error": float(orthogonality.max()),
-        "max_tum_center_difference": center_error,
+        "max_matrix_text_position_difference": position_error,
+        "max_matrix_text_rotation_difference": rotation_error,
         "position_used_as_filter_measurement": False,
         "scale_estimation": "Не выполняется; λ=0 сохранён только для совместимости",
         "imu_samples": len(imu),
