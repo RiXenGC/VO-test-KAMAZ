@@ -233,6 +233,7 @@ class FilterConfig:
     vo_orientation_nis_gate: float = 30.0
     vo_orientation_stride: int = 1
     vo_orientation_vertical_only: bool = False
+    vo_orientation_segment_s: float | None = None
     constant_speed_mps: float | None = None
     constant_speed_std: float = 1.0
     constant_speed_stride: int = 40
@@ -292,7 +293,7 @@ def initial_covariance(config):
 
 
 def process_noise(config, dt):
-    """Единая дискретная ковариация процесса для ESKF и UKF."""
+    """Постоянная дискретная модель шума и случайного блуждания смещений."""
     Q = np.zeros((ERROR_SIZE, ERROR_SIZE))
     Q[V, V] = np.eye(3) * config.accel_noise**2 * dt
     Q[P, P] = np.eye(3) * config.accel_noise**2 * dt**3 / 3
@@ -552,7 +553,8 @@ def project_visual_rotation(state, vectors, config, vertical_axis):
 
 
 def ekf_visual_orientation_update(
-    state, covariance, measured_rotation, config, vertical_axis=None
+    state, covariance, measured_rotation, config, vertical_axis=None,
+    additional_covariance=None,
 ):
     """Коррекция относительной визуальной ориентации с отдельным NIS."""
     innovation = project_visual_rotation(
@@ -564,6 +566,11 @@ def ekf_visual_orientation_update(
         local_axis = state.R.T @ (vertical_axis / np.linalg.norm(vertical_axis))
         H[:, THETA] = np.outer(local_axis, local_axis)
     measurement_covariance = np.eye(3) * config.vo_orientation_std**2
+    if additional_covariance is not None:
+        anchor_covariance = (additional_covariance + additional_covariance.T) / 2
+        if not np.isfinite(anchor_covariance).all():
+            raise ValueError("Ковариация ориентационной опоры содержит NaN/Inf")
+        measurement_covariance = measurement_covariance + anchor_covariance
     return kalman_update(
         state, covariance, innovation, H, measurement_covariance,
         config.vo_orientation_nis_gate, config,
@@ -832,7 +839,8 @@ def ukf_rotation_increment_update(
 
 
 def ukf_visual_orientation_update(
-    state, covariance, measured_rotation, config, transform, timestamp, vertical_axis=None
+    state, covariance, measured_rotation, config, transform, timestamp, vertical_axis=None,
+    additional_covariance=None,
 ):
     """Сигма-точечная коррекция относительной визуальной ориентации."""
     errors = transform.points(covariance, "visual_orientation", timestamp)
@@ -842,9 +850,14 @@ def ukf_visual_orientation_update(
     measurement = project_visual_rotation(
         state, orientation_residual(state, measured_rotation), config, vertical_axis
     )
+    measurement_covariance = np.eye(3) * config.vo_orientation_std**2
+    if additional_covariance is not None:
+        anchor_covariance = (additional_covariance + additional_covariance.T) / 2
+        if not np.isfinite(anchor_covariance).all():
+            raise ValueError("Ковариация ориентационной опоры содержит NaN/Inf")
+        measurement_covariance = measurement_covariance + anchor_covariance
     return ukf_measurement_update(
-        state, covariance, predicted, measurement,
-        np.eye(3) * config.vo_orientation_std**2, transform,
+        state, covariance, predicted, measurement, measurement_covariance, transform,
         config.vo_orientation_nis_gate, errors, config,
     )
 
@@ -1115,6 +1128,10 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
         config.vo_orientation_std <= 0 or config.vo_orientation_stride < 1
     ):
         raise ValueError("Некорректные шум или шаг визуальной ориентации")
+    if config.vo_orientation_segment_s is not None and (
+        not np.isfinite(config.vo_orientation_segment_s) or config.vo_orientation_segment_s <= 0
+    ):
+        raise ValueError("Длительность ориентационного участка должна быть положительной")
 
     times = np.asarray(imu["timestamp"], dtype=float)
     if len(times) == 0 or not np.isfinite(times).all():
@@ -1130,9 +1147,14 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
     vo = np.asarray(vo, dtype=float)
     if vo.ndim != 2 or vo.shape[1] not in (8, 13):
         raise ValueError("VO должен иметь N×13 с матрицей R или legacy N×8 TUM")
+    segmented_orientation = config.vo_orientation_segment_s is not None
+    vo_absolute_rotation = (
+        vo_rotation_series(vo) if segmented_orientation and len(vo) else None
+    )
     vo_relative_rotation = (
         visual_relative_rotations(vo, config.R_WV)
-        if config.use_vo_orientation_updates else np.empty((0, 3, 3))
+        if config.use_vo_orientation_updates and not segmented_orientation
+        else np.empty((0, 3, 3))
     )
     rng = np.random.default_rng(config.random_seed)
     vo_original_time = vo[:, 0].copy()
@@ -1170,12 +1192,18 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
             or config.use_vo_increment_updates
         ) else 0,
         "vo_orientation_accepted": 0, "vo_orientation_rejected": 0,
+        "vo_orientation_anchor": 0,
         "vo_increment_translation_accepted": 0, "vo_increment_translation_rejected": 0,
         "vo_increment_rotation_accepted": 0, "vo_increment_rotation_rejected": 0,
         "constant_speed_accepted": 0, "constant_speed_rejected": 0,
     }
     orientation_events, visual_events, clamp_events, time_events = [], [], [], []
     visual_orientation_events = []
+    orientation_anchor_events = []
+    orientation_segment = None
+    anchor_filter_rotation = None
+    anchor_visual_rotation = None
+    anchor_covariance = None
     increment_events = []
     constant_speed_events = []
     information_matrix = np.zeros((ERROR_SIZE, ERROR_SIZE))
@@ -1329,33 +1357,70 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
                 and current_vo_index % config.vo_orientation_stride == 0
             ):
                 visual_orientation_started = time.perf_counter()
-                measured_rotation = vo_relative_rotation[current_vo_index]
-                if method == "ESKF":
-                    state, covariance, nis, accepted, info = ekf_visual_orientation_update(
-                        state, covariance, measured_rotation, config, vertical_axis
-                    )
-                else:
-                    state, covariance, nis, accepted, info = ukf_visual_orientation_update(
-                        state, covariance, measured_rotation, config, transform, timestamp, vertical_axis
-                    )
-                counts["vo_orientation_accepted" if accepted else "vo_orientation_rejected"] += 1
-                visual_orientation_nis.append(nis)
-                offset = float(timestamp - vo_timestamp)
-                visual_orientation_events.append({
-                    "vo_timestamp": vo_timestamp,
-                    "source_vo_timestamp": float(vo_original_time[current_vo_index]),
-                    "imu_timestamp": float(timestamp),
-                    "time_offset": offset,
-                    "vo_index": current_vo_index,
-                    "imu_index": index,
-                    "NIS": float(nis), "accepted": bool(accepted),
-                    "sync_position_bound": float(np.linalg.norm(state.v) * abs(offset)),
-                    "sync_lever_bound": float(
-                        np.linalg.norm(prepared["gyro"][index] - state.bg)
-                        * abs(offset) * np.linalg.norm(config.t_BC)
-                    ),
-                    **info,
-                })
+                is_anchor = False
+                if segmented_orientation:
+                    segment = int(np.floor(
+                        (vo_timestamp - vo_time[0]) / config.vo_orientation_segment_s + 1e-12
+                    ))
+                    if segment != orientation_segment:
+                        # Переопора не является новым измерением: состояние и P не корректируются.
+                        orientation_segment = segment
+                        anchor_filter_rotation = state.R.copy()
+                        anchor_visual_rotation = vo_absolute_rotation[current_vo_index].copy()
+                        anchor_covariance = covariance[THETA, THETA].copy()
+                        orientation_anchor_events.append({
+                            "segment": segment, "vo_timestamp": vo_timestamp,
+                            "source_vo_timestamp": float(vo_original_time[current_vo_index]),
+                            "imu_timestamp": float(timestamp), "imu_index": index,
+                            "visual_rotation_index": current_vo_index,
+                            "filter_rotation": anchor_filter_rotation,
+                            "visual_rotation": anchor_visual_rotation,
+                            "orientation_covariance_diagonal": np.diag(anchor_covariance).copy(),
+                        })
+                        counts["vo_orientation_anchor"] += 1
+                        is_anchor = True
+
+                if not is_anchor:
+                    if segmented_orientation:
+                        relative_to_anchor = (
+                            vo_absolute_rotation[current_vo_index] @ anchor_visual_rotation.T
+                        )
+                        measured_rotation = (
+                            anchor_filter_rotation @ config.R_WV
+                            @ relative_to_anchor @ config.R_WV.T
+                        )
+                    else:
+                        measured_rotation = vo_relative_rotation[current_vo_index]
+
+                    if method == "ESKF":
+                        state, covariance, nis, accepted, info = ekf_visual_orientation_update(
+                            state, covariance, measured_rotation, config, vertical_axis,
+                            additional_covariance=anchor_covariance,
+                        )
+                    else:
+                        state, covariance, nis, accepted, info = ukf_visual_orientation_update(
+                            state, covariance, measured_rotation, config, transform, timestamp,
+                            vertical_axis, additional_covariance=anchor_covariance,
+                        )
+                    counts["vo_orientation_accepted" if accepted else "vo_orientation_rejected"] += 1
+                    visual_orientation_nis.append(nis)
+                    offset = float(timestamp - vo_timestamp)
+                    visual_orientation_events.append({
+                        "vo_timestamp": vo_timestamp,
+                        "source_vo_timestamp": float(vo_original_time[current_vo_index]),
+                        "imu_timestamp": float(timestamp),
+                        "time_offset": offset,
+                        "vo_index": current_vo_index,
+                        "imu_index": index,
+                        "segment": orientation_segment,
+                        "NIS": float(nis), "accepted": bool(accepted),
+                        "sync_position_bound": float(np.linalg.norm(state.v) * abs(offset)),
+                        "sync_lever_bound": float(
+                            np.linalg.norm(prepared["gyro"][index] - state.bg)
+                            * abs(offset) * np.linalg.norm(config.t_BC)
+                        ),
+                        **info,
+                    })
                 visual_orientation_elapsed += time.perf_counter() - visual_orientation_started
 
             if config.use_vo_increment_updates and current_vo_index > 0:
@@ -1505,6 +1570,7 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
     output["orientation_events"] = orientation_events
     output["visual_events"] = visual_events
     output["visual_orientation_events"] = visual_orientation_events
+    output["orientation_anchor_events"] = orientation_anchor_events
     output["increment_events"] = increment_events
     output["constant_speed_events"] = constant_speed_events
     output["constant_speed_nis"] = np.asarray(constant_speed_nis)
