@@ -493,14 +493,16 @@ def vo_rotation_series(vo):
     return rotations
 
 
-def visual_relative_rotations(vo, rotation_wv):
-    """Формирует матрицы R для прямой ориентационной коррекции без перехода к ΔR/Δt."""
+def visual_relative_rotations(vo, rotation_wv, initial_filter_rotation=None):
+    """Формирует R_WB,0 R_WV R_VC,k R_VC,0ᵀ R_WVᵀ без перехода к ΔR/Δt."""
     vo = np.asarray(vo, dtype=float)
     if len(vo) == 0:
         return np.empty((0, 3, 3))
+    if initial_filter_rotation is None:
+        initial_filter_rotation = np.eye(3)
     rotations = vo_rotation_series(vo)
     relative = rotations @ rotations[0].T
-    return rotation_wv @ relative @ rotation_wv.T
+    return initial_filter_rotation @ rotation_wv @ relative @ rotation_wv.T
 
 
 def visual_pose_increments(
@@ -1193,6 +1195,7 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
     prepared = prepare_imu(imu, config)
     vertical_axis = -prepared["gravity"] / np.linalg.norm(prepared["gravity"])
     state, covariance, initialization = initialize_filter(prepared, config)
+    initial_filter_rotation = state.R.copy()
     transform = UnscentedTransform(config) if method == "UKF" else None
     output = empty_output(len(times), times)
 
@@ -1206,7 +1209,7 @@ def run_filter(imu, vo=None, config=None, method="ESKF"):
         vo_rotation_series(vo) if segmented_orientation and len(vo) else None
     )
     vo_relative_rotation = (
-        visual_relative_rotations(vo, config.R_WV)
+        visual_relative_rotations(vo, config.R_WV, initial_filter_rotation)
         if config.use_vo_orientation_updates and not segmented_orientation
         else np.empty((0, 3, 3))
     )
