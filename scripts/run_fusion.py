@@ -49,12 +49,12 @@ COLORS = {
 GNSS_COLOR = "#111111"
 VO_VARIANTS = {
     "ORB": {
-        "path": "results/VO/ORB/orb_tum.txt",
+        "path": "results/VO/ORB/orb_matrix.npz",
         "tracking_mode": "descriptor",
         "enable_sky_mask": True,
     },
     "DSO": {
-        "path": "results/VO/DSO/dso_tum.txt",
+        "path": "results/VO/DSO/dso_matrix.npz",
         "tracking_mode": "direct_photometric",
         "enable_sky_mask": True,
     },
@@ -229,10 +229,17 @@ class FusionExperiment:
         self.raw_imu = np.genfromtxt(
             ROOT / "results" / "IMU" / "imu_raw.csv", delimiter=",", names=True
         )
-        self.vo = {
-            name: np.loadtxt(ROOT / variant["path"])
-            for name, variant in VO_VARIANTS.items()
-        }
+        self.vo = {}
+        for name, variant in VO_VARIANTS.items():
+            path = ROOT / variant["path"]
+            if path.suffix == ".npz":
+                with np.load(path) as data:
+                    self.vo[name] = np.column_stack((
+                        data["timestamp"], data["position"],
+                        data["rotation"].reshape(-1, 9),
+                    ))
+            else:
+                self.vo[name] = np.loadtxt(path)
         self.gnss = {
             name: np.genfromtxt(ROOT / "results" / "GNSS" / f"gnss_{suffix}.csv", delimiter=",", names=True)
             for name, suffix in [("ГНСС 1", "one")]
@@ -258,8 +265,10 @@ class FusionExperiment:
             mount_x_deg=-16.5,
             mount_z_deg=0.5,
             use_orientation_updates=False,
-            use_imu_orientation_message=False,
+            use_imu_orientation_message=True,
             gravity_W=np.array([0.0, 0.0, -9.80665]),
+            t_WV=np.zeros(3),
+            t_BC=np.zeros(3),
             initialization_mode="programmatic",
             visual_model="aligned_position_no_lever",
             vo_orientation_std=self.vo_orientation_std,
@@ -297,7 +306,7 @@ class FusionExperiment:
             scale = float(np.exp(log_scale))
             self.visual_initialization[name] = {
                 "R_WV": rotation,
-                "t_WV": -scale * rotation @ trajectory[0, 1:4],
+                "t_WV": np.zeros(3),
                 "initial_log_scale": log_scale,
                 "initial_scale": scale,
                 "calibration_status": alignment.get(
@@ -670,7 +679,7 @@ def main():
     parser.add_argument("--degradation", action="store_true")
     parser.add_argument(
         "--vo-rotation", action="store_true",
-        help="Дополнительно использовать относительную ориентацию TUM",
+        help="Дополнительно использовать относительную ориентацию VO",
     )
     parser.add_argument(
         "--vo-rotation-std", type=float, default=0.10,

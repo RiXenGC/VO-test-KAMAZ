@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw, ImageFont
 from vision_masks import dynamic_ground_mask
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 ALGORITHMS = {
     "ORB": ("orb", (35, 70, 220)),
     "DSO": ("dso", (60, 160, 60)),

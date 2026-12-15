@@ -44,7 +44,7 @@ def main():
     )
     config = replace(
         experiment.base_config(), use_orientation_updates=False,
-        use_imu_orientation_message=False,
+        use_imu_orientation_message=True,
         gravity_W=np.array([0.0, 0.0, -9.80665]),
         use_vo_updates=False, use_vo_orientation_updates=False,
         use_vo_increment_updates=False, scenario=args.scenario,
@@ -95,19 +95,24 @@ def main():
         writer.writerow(row)
     save_json(directory / "metrics.json", [row])
 
-    with (REPORT_DIR / "fusion_metrics.csv").open(encoding="utf-8", newline="") as stream:
-        metric_rows = [
-            item for item in csv.DictReader(stream)
-            if item["scenario"] != args.scenario and item["reference"] == "ГНСС 1"
-        ]
+    metrics_path = REPORT_DIR / "fusion_metrics.csv"
+    if metrics_path.is_file():
+        with metrics_path.open(encoding="utf-8", newline="") as stream:
+            metric_rows = [
+                item for item in csv.DictReader(stream)
+                if item["scenario"] != args.scenario and item["reference"] == "ГНСС 1"
+            ]
+    else:
+        metric_rows = []
     metric_rows.append(row)
-    with (REPORT_DIR / "fusion_metrics.csv").open("w", newline="", encoding="utf-8") as stream:
+    with metrics_path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(metric_rows[0]))
         writer.writeheader()
         writer.writerows(metric_rows)
     save_json(REPORT_DIR / "fusion_metrics.json", metric_rows)
 
-    manifest = json.loads((REPORT_DIR / "manifest.json").read_text(encoding="utf-8"))
+    manifest_path = REPORT_DIR / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else []
     manifest = [item for item in manifest if item["scenario"] != args.scenario]
     manifest.append({
         "id": args.scenario.split("_")[0], "scenario": args.scenario,
@@ -117,13 +122,16 @@ def main():
         "constant_speed_constraint": False, "cutoff_hz": args.cutoff,
         "mount_x_deg": args.mount_x, "mount_z_deg": args.mount_z,
     })
-    save_json(REPORT_DIR / "manifest.json", manifest)
+    save_json(manifest_path, manifest)
 
-    summary = json.loads((REPORT_DIR / "summary.json").read_text(encoding="utf-8"))
+    summary_path = REPORT_DIR / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
     summary["scenarios"] = len(manifest)
+    summary["initial_speed_kmh"] = 35.0
+    summary["constant_speed_in_fusion"] = False
     summary.setdefault("inertial_baselines", {})[args.scenario] = row
     summary["inertial_baseline"] = summary["inertial_baselines"].get("16_INS_ONLY", row)
-    save_json(REPORT_DIR / "summary.json", summary)
+    save_json(summary_path, summary)
     save_json(REPORT_DIR / "status.json", {
         "status": "completed", "scenarios": len(manifest),
         "directories": [item["directory"] for item in manifest],
@@ -132,11 +140,11 @@ def main():
         shutil.copy2(workspace / filename, directory / filename)
     shutil.rmtree(workspace)
 
-    # В общий отчёт включаем выбранную скоростную серию, если она уже рассчитана.
-    if (REPORT_DIR / "constant_speed" / "summary.json").is_file():
+    has_fusion_cases = any(item["type"] == "fusion" for item in manifest)
+    if has_fusion_cases and (REPORT_DIR / "constant_speed" / "summary.json").is_file():
         from run_constant_fusion import activate_best_speed
         activate_best_speed()
-    else:
+    elif has_fusion_cases:
         plot_all_cases(manifest, metric_rows)
     print(f"Сценарий: {directory}")
     print(f"ГНСС 1: ATE={row['primary_ATE_RMSE']:.6f} м, RPE 1 с={row['primary_RPE_RMSE_1s']:.6f} м")

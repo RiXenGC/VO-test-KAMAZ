@@ -57,7 +57,7 @@ def config_for(name, rotation_wv):
         mount_z_deg=0.5,
         scale_mode="frozen",
         use_orientation_updates=False,
-        use_imu_orientation_message=False,
+        use_imu_orientation_message=True,
         gravity_W=np.array([0.0, 0.0, -9.80665]),
         use_vo_updates=False,
         use_vo_increment_updates=False,
@@ -301,7 +301,7 @@ def euler_degrees(rotations):
 
 
 def plot_orientation(cases, vo, prepared, rotation_wv):
-    imu_angles = euler_degrees(prepared["relative_rotations"])
+    imu_angles = euler_degrees(quat_to_rotation(cases["01_INS_ONLY"]["result"]["q"]))
     vo_angles = euler_degrees(visual_relative_rotations(vo, rotation_wv))
     direct_angles = euler_degrees(quat_to_rotation(cases["02_ORB_R"]["result"]["q"]))
     reset_angles = euler_degrees(quat_to_rotation(cases["03_ORB_R_RESET"]["result"]["q"]))
@@ -312,7 +312,7 @@ def plot_orientation(cases, vo, prepared, rotation_wv):
     figure, axes = plt.subplots(3, 1, figsize=(16, 12), sharex=True)
     for index, label in enumerate(["Крен", "Тангаж", "Курс"]):
         axis = axes[index]
-        axis.plot(time_imu, imu_angles[:, index], color="#333333", linewidth=1.1, label="БИНС")
+        axis.plot(time_imu, imu_angles[:, index], color="#333333", linewidth=1.1, label="БИНС: интегрирование ω")
         axis.plot(time_vo, vo_angles[:, index], color="#2ca02c", linewidth=1.1, label="ORB R от начального кадра")
         axis.plot(time_imu, direct_angles[:, index], color="#1f77b4", linewidth=1.1, label="ESKF: прямая ORB R")
         axis.plot(time_imu, reset_angles[:, index], color="#d62728", linewidth=1.1, label="ESKF: переопора 10 с")
@@ -379,7 +379,7 @@ def plot_scheme():
     for start, end in [(0.17, 0.21), (0.39, 0.44), (0.62, 0.66), (0.84, 0.86)]:
         arrow(axis, (start, 0.70), (end, 0.70))
 
-    box(axis, (0.25, 0.34), "Ориентация БИНС", color="#e8f0fb")
+    box(axis, (0.25, 0.34), "Начальная ориентация\nиз кватерниона БИНС", color="#e8f0fb")
     box(axis, (0.55, 0.42), "Прямая ORB R\nот кадра 0", color="#eaf5e8")
     box(axis, (0.55, 0.15), "ORB R с переопорой\nот текущей оценки ESKF", color="#fff0e5")
     box(axis, (0.10, 0.12), "ГНСС 1", color="#eeeeee")
@@ -389,7 +389,7 @@ def plot_scheme():
     arrow(axis, (0.62, 0.20), (0.72, 0.64))
     arrow(axis, (0.95, 0.64), (0.90, 0.25))
     arrow(axis, (0.19, 0.12), (0.81, 0.17))
-    axis.text(0.5, 0.94, "Два варианта ориентационной коррекции БИНС и ORB", ha="center", fontsize=24)
+    axis.text(0.5, 0.94, "Два варианта визуальной ориентационной коррекции", ha="center", fontsize=24)
     save_figure(figure, OUTPUT_DIR / "fusion_scheme.png")
 
 

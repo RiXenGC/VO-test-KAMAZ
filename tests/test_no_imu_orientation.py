@@ -92,16 +92,50 @@ class NoImuOrientationTest(unittest.TestCase):
         self.assertIsNone(diagnostics["rotation_residual_median_deg"])
         self.assertTrue(diagnostics["quality_pass"])
 
-    def test_report_configuration_has_no_imu_orientation_and_zero_translations(self):
+    def test_report_configuration_uses_imu_only_for_initialization(self):
         for name in ("01_INS_ONLY", "02_ORB_R", "03_ORB_R_RESET"):
             with self.subTest(name=name):
                 config = config_for(name, np.eye(3))
                 self.assertFalse(config.use_orientation_updates)
-                self.assertFalse(config.use_imu_orientation_message)
+                self.assertTrue(config.use_imu_orientation_message)
                 np.testing.assert_allclose(config.t_WV, np.zeros(3))
                 np.testing.assert_allclose(config.t_BC, np.zeros(3))
                 np.testing.assert_allclose(config.initial_velocity, [0.0, INITIAL_SPEED, 0.0])
                 self.assertEqual(INITIAL_SPEED, 35.0 / 3.6)
+
+    def test_imu_quaternion_sets_initial_tilt_without_updates(self):
+        count = 4
+        q0 = np.array([0.1, 0.2, 0.3, 0.9])
+        q0 /= np.linalg.norm(q0)
+        imu = imu_without_orientation(count)
+        for index, axis in enumerate("xyzw"):
+            imu[f"orientation_{axis}"] = np.full(count, q0[index])
+        initial_up = quat_to_rotation(q0).T @ np.array([0.0, 0.0, 1.0])
+        for index, axis in enumerate("xyz"):
+            imu[f"linear_acceleration_{axis}"] = np.full(count, initial_up[index] * 9.80665)
+        config = FilterConfig(
+            mount_x_deg=0.0, mount_z_deg=0.0,
+            use_imu_orientation_message=True, use_orientation_updates=False,
+            use_vo_updates=False,
+        )
+        prepared = prepare_imu(imu, config)
+        np.testing.assert_allclose(
+            prepared["initial_rotation"] @ initial_up, [0.0, 0.0, 1.0], atol=1e-12,
+        )
+        for method in ("ESKF", "UKF"):
+            with self.subTest(method=method):
+                result = run_filter(imu, None, config, method)
+                np.testing.assert_allclose(
+                    quat_to_rotation(result["q"][0]), prepared["initial_rotation"], atol=1e-12,
+                )
+                np.testing.assert_allclose(result["p"], 0.0, atol=2e-4)
+                np.testing.assert_allclose(result["v"], 0.0, atol=1e-3)
+                self.assertEqual(result["diagnostics"]["counts"]["orientation_accepted"], 0)
+                self.assertEqual(result["diagnostics"]["counts"]["orientation_rejected"], 0)
+                self.assertEqual(
+                    result["diagnostics"]["initialization"]["initial_orientation_source"],
+                    "imu_quaternion",
+                )
 
 
 if __name__ == "__main__":

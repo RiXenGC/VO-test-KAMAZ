@@ -221,7 +221,7 @@ class FilterConfig:
     ukf_beta: float = 2.0
     ukf_kappa: float = 0.0
     use_orientation_updates: bool = True
-    # Если False, кватернион БИНС не читается; гравитация задаётся через gravity_W.
+    # True: кватернион задаёт начальный наклон; поправки включаются отдельным флагом выше.
     use_imu_orientation_message: bool = True
     gravity_W: np.ndarray | None = None
     use_vo_updates: bool = True
@@ -869,28 +869,45 @@ def prepare_imu(imu, config):
     mount = mount_rotation(config)
     gyro = np.column_stack([imu[f"angular_velocity_{axis}"] for axis in "xyz"]) @ mount.T
     accel = np.column_stack([imu[f"linear_acceleration_{axis}"] for axis in "xyz"]) @ mount.T
+    gravity = (
+        np.array([0.0, 0.0, -9.80665])
+        if config.gravity_W is None else np.asarray(config.gravity_W, dtype=float).copy()
+    )
+    if gravity.shape != (3,) or not np.isfinite(gravity).all() or np.linalg.norm(gravity) < 1e-9:
+        raise ValueError("Нужен корректный gravity_W")
     if not config.use_imu_orientation_message:
-        gravity = (
-            np.array([0.0, 0.0, -9.80665])
-            if config.gravity_W is None else np.asarray(config.gravity_W, dtype=float).copy()
-        )
-        if gravity.shape != (3,) or not np.isfinite(gravity).all() or np.linalg.norm(gravity) < 1e-9:
-            raise ValueError("При отключённом сообщении ориентации нужен корректный gravity_W")
         return {
             "gyro": gyro, "accel": accel, "relative_rotations": None,
-            "gravity": gravity, "mount": mount,
+            "gravity": gravity, "mount": mount, "initial_rotation": np.eye(3),
         }
 
     q = np.column_stack([imu[f"orientation_{axis}"] for axis in "xyzw"])
     if not np.isfinite(q).all() or np.linalg.norm(q, axis=1).min() < 1e-12:
         raise ValueError("Обнаружен нулевой или нечисленный кватернион")
     rotations = quat_to_rotation(normalize_quaternion(q))
-    # sensor_msgs/Imu задаёт R_OD: датчик → мир. Нужны R_BO,0 и R_B0,Bk.
     relative = mount @ rotations[0].T @ rotations @ mount.T
-    gravity = mount @ rotations[0].T @ np.array([0.0, 0.0, -9.80665])
+
+    # Из сообщения берём только наклон. Начальный курс по-прежнему задаёт OY системы B0.
+    body_up = mount @ rotations[0].T @ np.array([0.0, 0.0, 1.0])
+    body_up /= np.linalg.norm(body_up)
+    body_forward = np.array([0.0, 1.0, 0.0])
+    body_forward -= (body_forward @ body_up) * body_up
+    if np.linalg.norm(body_forward) < 1e-9:
+        raise ValueError("Невозможно определить начальный курс по заданной вертикали")
+    body_forward /= np.linalg.norm(body_forward)
+    body_left = np.cross(body_up, body_forward)
+    body_left /= np.linalg.norm(body_left)
+    body_basis = np.column_stack((body_forward, body_left, body_up))
+    world_basis = np.column_stack((
+        np.array([0.0, 1.0, 0.0]),
+        np.array([-1.0, 0.0, 0.0]),
+        np.array([0.0, 0.0, 1.0]),
+    ))
+    initial_rotation = world_basis @ body_basis.T
+    relative = initial_rotation @ relative
     return {
         "gyro": gyro, "accel": accel, "relative_rotations": relative,
-        "gravity": gravity, "mount": mount,
+        "gravity": gravity, "mount": mount, "initial_rotation": initial_rotation,
     }
 
 
@@ -915,6 +932,7 @@ def initialize_filter(prepared, config):
             "mode": "external", "static_confirmed": False,
         }
 
+    initial_rotation = prepared.get("initial_rotation", np.eye(3))
     static_index = None
     if config.initialization_mode == "static":
         static_index = static_window_index(prepared["gyro"], prepared["accel"], config)
@@ -925,7 +943,7 @@ def initialize_filter(prepared, config):
         accel_mean = prepared["accel"][static_index:static_index + window].mean(axis=0)
         expected_force = -prepared["gravity"]
         state = State(
-            np.zeros(3), np.zeros(3), np.eye(3), gyro_mean,
+            np.zeros(3), np.zeros(3), initial_rotation.copy(), gyro_mean,
             accel_mean - expected_force, 0.0,
         )
         diagnostics = {
@@ -945,12 +963,14 @@ def initialize_filter(prepared, config):
     expected_force = -prepared["gravity"]
     residual = measured_force - expected_force
     state = State(
-        np.zeros(3), config.initial_velocity.copy(), np.eye(3),
+        np.zeros(3), config.initial_velocity.copy(), initial_rotation.copy(),
         np.zeros(3), np.zeros(3), float(config.initial_log_scale),
     )
     return state, initial_covariance(config), {
         "mode": "programmatic",
         "static_confirmed": False,
+        "initial_orientation_source": "imu_quaternion" if config.use_imu_orientation_message else "identity",
+        "initial_rotation": initial_rotation.tolist(),
         "static_samples_checked": int(sample_count),
         "initial_velocity": state.v.tolist(),
         "initial_log_scale": float(state.log_scale),
@@ -1066,7 +1086,7 @@ def motion_map_alignment(
             for index, visual_rotation in enumerate(visual_rotations):
                 visual_relative = visual_rotation @ initial_visual_rotation.T
                 predicted = rotation @ visual_relative @ rotation.T
-                measured = rotations[nearest[index]]
+                measured = rotations[nearest[index]] @ rotations[0].T
                 residuals.append(np.linalg.norm(rotation_log(measured.T @ predicted)))
         residuals = np.asarray(residuals)
         candidates.append({

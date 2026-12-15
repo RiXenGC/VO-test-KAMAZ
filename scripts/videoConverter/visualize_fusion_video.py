@@ -10,7 +10,7 @@ from matplotlib import font_manager
 from PIL import Image, ImageDraw, ImageFont
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 METHODS = ("ORB_ESKF", "ORB_UKF", "DSO_ESKF", "DSO_UKF")
 COLORS = {
     "ORB_ESKF": (60, 60, 210),
@@ -184,7 +184,7 @@ def main():
 
     combined_plot = TrajectoryPlot(datasets, (1090, 495), detailed=True)
     method_plots = {
-        method: TrajectoryPlot(datasets, (465, 425), origin_zoom=True)
+        method: TrajectoryPlot({method: datasets[method]}, (465, 425))
         for method in methods
     }
 
