@@ -56,7 +56,9 @@ def config_for(name, rotation_wv):
         mount_x_deg=-16.5,
         mount_z_deg=0.5,
         scale_mode="frozen",
-        use_orientation_updates=True,
+        use_orientation_updates=False,
+        use_imu_orientation_message=False,
+        gravity_W=np.array([0.0, 0.0, -9.80665]),
         use_vo_updates=False,
         use_vo_increment_updates=False,
         use_vo_rotation_increment_updates=False,
@@ -66,6 +68,7 @@ def config_for(name, rotation_wv):
         constant_speed_mps=None,
         R_WV=rotation_wv.copy(),
         t_WV=np.zeros(3),
+        t_BC=np.zeros(3),
         scenario=name,
         time_policy="skip_duplicates",
     )
@@ -153,6 +156,9 @@ def check_result(result, name):
     assert counts["vo_increment_translation_accepted"] == 0
     assert counts["vo_increment_rotation_accepted"] == 0
     assert counts["constant_speed_accepted"] == 0
+    assert counts["orientation_accepted"] == 0
+    assert counts["orientation_rejected"] == 0
+    assert not result["orientation_events"]
     assert not result["visual_events"]
     assert not result["increment_events"]
     assert not result["constant_speed_events"]
@@ -425,6 +431,11 @@ def save_tables(cases):
         config = asdict(config_for(name, np.eye(3)))
         flags.append({
             "scenario": name,
+            "use_imu_orientation_message": config["use_imu_orientation_message"],
+            "use_imu_orientation_update": config["use_orientation_updates"],
+            "gravity_W": config["gravity_W"].tolist(),
+            "t_WV": config["t_WV"].tolist(),
+            "t_BC": config["t_BC"].tolist(),
             "vo_position": config["use_vo_updates"],
             "vo_translation_increment": config["use_vo_increment_updates"],
             "vo_rotation_increment": config["use_vo_rotation_increment_updates"],
@@ -445,6 +456,8 @@ def save_tables(cases):
         "initial_gyro_bias_std", "initial_accel_bias_std", "orientation_std",
         "orientation_stride", "orientation_nis_gate", "vo_orientation_std",
         "vo_orientation_stride", "vo_orientation_nis_gate", "scale_mode",
+        "use_orientation_updates", "use_imu_orientation_message", "gravity_W",
+        "initial_velocity", "t_WV", "t_BC",
     ]
     with (OUTPUT_DIR / "filter_parameters.csv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=["parameter", "value"])

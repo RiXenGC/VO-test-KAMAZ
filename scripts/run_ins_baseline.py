@@ -43,7 +43,9 @@ def main():
         REPORT_DIR.parent / "GNSS" / "gnss_one.csv", delimiter=",", names=True,
     )
     config = replace(
-        experiment.base_config(), use_orientation_updates=True,
+        experiment.base_config(), use_orientation_updates=False,
+        use_imu_orientation_message=False,
+        gravity_W=np.array([0.0, 0.0, -9.80665]),
         use_vo_updates=False, use_vo_orientation_updates=False,
         use_vo_increment_updates=False, scenario=args.scenario,
     )

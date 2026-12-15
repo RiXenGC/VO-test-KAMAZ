@@ -221,6 +221,9 @@ class FilterConfig:
     ukf_beta: float = 2.0
     ukf_kappa: float = 0.0
     use_orientation_updates: bool = True
+    # Если False, кватернион БИНС не читается; гравитация задаётся через gravity_W.
+    use_imu_orientation_message: bool = True
+    gravity_W: np.ndarray | None = None
     use_vo_updates: bool = True
     use_vo_increment_updates: bool = False
     # Дополнительный канал ΔR→гироскоп отключён: основная модель использует прямую коррекцию по R.
@@ -866,6 +869,18 @@ def prepare_imu(imu, config):
     mount = mount_rotation(config)
     gyro = np.column_stack([imu[f"angular_velocity_{axis}"] for axis in "xyz"]) @ mount.T
     accel = np.column_stack([imu[f"linear_acceleration_{axis}"] for axis in "xyz"]) @ mount.T
+    if not config.use_imu_orientation_message:
+        gravity = (
+            np.array([0.0, 0.0, -9.80665])
+            if config.gravity_W is None else np.asarray(config.gravity_W, dtype=float).copy()
+        )
+        if gravity.shape != (3,) or not np.isfinite(gravity).all() or np.linalg.norm(gravity) < 1e-9:
+            raise ValueError("При отключённом сообщении ориентации нужен корректный gravity_W")
+        return {
+            "gyro": gyro, "accel": accel, "relative_rotations": None,
+            "gravity": gravity, "mount": mount,
+        }
+
     q = np.column_stack([imu[f"orientation_{axis}"] for axis in "xyzw"])
     if not np.isfinite(q).all() or np.linalg.norm(q, axis=1).min() < 1e-12:
         raise ValueError("Обнаружен нулевой или нечисленный кватернион")
@@ -994,7 +1009,7 @@ def motion_map_alignment(
     imu_relative_rotations,
     window_s=10.0,
 ):
-    """Согласует карту по движению, а знак нормали — по поворотам БИНС без ГНСС."""
+    """Согласует карту по движению; проверка поворотов БИНС выполняется только при их наличии."""
     vo = np.asarray(vo, dtype=float)
     if vo.ndim != 2 or vo.shape[1] not in (8, 13) or len(vo) < 10:
         raise ValueError("Для согласования карты нужны не менее десяти поз VO")
@@ -1021,7 +1036,10 @@ def motion_map_alignment(
     world_basis = np.column_stack((world_forward, world_left, up))
 
     times = np.asarray(imu_timestamp, dtype=float)
-    rotations = np.asarray(imu_relative_rotations, dtype=float)
+    rotations = (
+        None if imu_relative_rotations is None
+        else np.asarray(imu_relative_rotations, dtype=float)
+    )
     right = np.searchsorted(times, selected[:, 0]).clip(1, len(times) - 1)
     left = right - 1
     nearest = np.where(
@@ -1030,8 +1048,8 @@ def motion_map_alignment(
         right,
     )
     time_offsets = np.abs(times[nearest] - selected[:, 0])
-    visual_rotations = vo_rotation_series(selected)
-    initial_visual_rotation = visual_rotations[0]
+    visual_rotations = vo_rotation_series(selected) if rotations is not None else None
+    initial_visual_rotation = visual_rotations[0] if visual_rotations is not None else None
 
     candidates = []
     for normal_sign in (1.0, -1.0):
@@ -1044,31 +1062,44 @@ def motion_map_alignment(
         rotation = world_basis @ basis.T
 
         residuals = []
-        for index, visual_rotation in enumerate(visual_rotations):
-            visual_relative = visual_rotation @ initial_visual_rotation.T
-            predicted = rotation @ visual_relative @ rotation.T
-            measured = rotations[nearest[index]]
-            residuals.append(np.linalg.norm(rotation_log(measured.T @ predicted)))
+        if rotations is not None:
+            for index, visual_rotation in enumerate(visual_rotations):
+                visual_relative = visual_rotation @ initial_visual_rotation.T
+                predicted = rotation @ visual_relative @ rotation.T
+                measured = rotations[nearest[index]]
+                residuals.append(np.linalg.norm(rotation_log(measured.T @ predicted)))
         residuals = np.asarray(residuals)
         candidates.append({
             "normal_sign": normal_sign,
             "rotation": rotation,
-            "median_residual_rad": float(np.median(residuals)),
-            "p95_residual_rad": float(np.percentile(residuals, 95)),
+            "median_residual_rad": float(np.median(residuals)) if residuals.size else None,
+            "p95_residual_rad": float(np.percentile(residuals, 95)) if residuals.size else None,
         })
 
-    best = min(candidates, key=lambda candidate: candidate["median_residual_rad"])
+    best = candidates[0] if rotations is None else min(
+        candidates, key=lambda candidate: candidate["median_residual_rad"]
+    )
     direction_ratio = float(singular_values[0] / max(singular_values[1], 1e-12))
     plane_ratio = float(singular_values[-1] / singular_values[0])
-    median_deg = float(np.degrees(best["median_residual_rad"]))
+    median_deg = (
+        None if best["median_residual_rad"] is None
+        else float(np.degrees(best["median_residual_rad"]))
+    )
     quality_pass = bool(
         direction_ratio >= 5.0
         and plane_ratio <= 0.05
-        and median_deg <= 15.0
+        and (rotations is None or median_deg <= 15.0)
         and time_offsets.max() <= 0.02
     )
     diagnostics = {
-        "mode": "motion_plane_with_imu_rotation_check",
+        "mode": (
+            "motion_plane_without_imu_orientation" if rotations is None
+            else "motion_plane_with_imu_rotation_check"
+        ),
+        "normal_sign_selection": (
+            "first_candidate_by_convention_no_imu_orientation" if rotations is None
+            else "minimum_imu_visual_rotation_residual"
+        ),
         "requested_window_s": float(window_s),
         "actual_duration_s": float(selected[-1, 0] - selected[0, 0]),
         "samples": int(len(selected)),
@@ -1082,7 +1113,10 @@ def motion_map_alignment(
             best["rotation"].T @ best["rotation"] - np.eye(3)
         )),
         "rotation_residual_median_deg": median_deg,
-        "rotation_residual_p95_deg": float(np.degrees(best["p95_residual_rad"])),
+        "rotation_residual_p95_deg": (
+            None if best["p95_residual_rad"] is None
+            else float(np.degrees(best["p95_residual_rad"]))
+        ),
         "normal_candidates": [
             {key: value for key, value in candidate.items() if key != "rotation"}
             for candidate in candidates
