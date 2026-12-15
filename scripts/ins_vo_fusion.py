@@ -333,7 +333,7 @@ def apply_error(state, error, protect_scale=False, config=None):
     result.ba += error[BA]
     unbounded = result.log_scale + float(error[SCALE])
     frozen = config is not None and config.scale_mode == "frozen"
-    result.log_scale = 0.0 if frozen else unbounded
+    result.log_scale = state.log_scale if frozen else unbounded
     clamped = False
     if protect_scale and config is not None and not frozen:
         bounded = float(np.clip(unbounded, config.log_scale_min, config.log_scale_max))
@@ -928,8 +928,6 @@ def initialize_filter(prepared, config):
     """Явная инициализация: external, static или программный макет."""
     if config.external_state is not None:
         external = config.external_state.copy()
-        if config.scale_mode == "frozen":
-            external.log_scale = 0.0
         return external, initial_covariance(config), {
             "mode": "external", "static_confirmed": False,
         }

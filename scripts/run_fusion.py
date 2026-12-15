@@ -197,6 +197,8 @@ class FusionExperiment:
         vo_vertical_only=False,
         imu_tilt_only=False,
         output_dir=None,
+        freeze_scale=False,
+        scale_calibration=None,
     ):
         if initial_speed_kmh <= 0:
             raise ValueError("Начальная скорость должна быть положительной")
@@ -204,6 +206,8 @@ class FusionExperiment:
             raise ValueError("Среднеквадратическая ошибка ориентации VO должна быть положительной")
         if rotation_only and include_degradation:
             raise ValueError("Деградационные сценарии не относятся к режиму только поворота")
+        if scale_calibration is not None and not freeze_scale:
+            raise ValueError("Файл калибровки масштаба требует --freeze-scale")
         self.run_id = run_id or datetime.now().strftime("run_%Y%m%d_%H%M%S")
         self.directory = Path(output_dir) if output_dir is not None else ROOT / "results" / "fusion" / self.run_id
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -215,6 +219,8 @@ class FusionExperiment:
         self.rotation_only = bool(rotation_only)
         self.vo_vertical_only = bool(vo_vertical_only)
         self.imu_tilt_only = bool(imu_tilt_only)
+        self.freeze_scale = bool(freeze_scale)
+        self.scale_calibration = Path(scale_calibration) if scale_calibration is not None else None
         self.methods = ROTATION_METHODS if self.rotation_only else METHODS
         self.colors = {
             scenario: COLORS[scenario.removesuffix("_ROTATION_ONLY")]
@@ -278,8 +284,12 @@ class FusionExperiment:
         )
 
     def initialize_visual_maps(self):
-        """Инициализирует карту только по VO и БИНС, без ГНСС."""
+        """Инициализирует карту по VO и БИНС; допускается готовая калибровка масштаба."""
         prepared = prepare_imu(self.imu, self.base_config())
+        gnss_calibration = (
+            json.loads(self.scale_calibration.read_text(encoding="utf-8"))
+            if self.scale_calibration is not None else None
+        )
         for name, trajectory in self.vo.items():
             if self.use_motion_alignment:
                 rotation, alignment = motion_map_alignment(
@@ -300,15 +310,25 @@ class FusionExperiment:
 
             if not accepted:
                 rotation = np.eye(3)
-            log_scale, scale_diagnostics = speed_scale_initialization(
-                trajectory, self.initial_speed_kmh / 3.6, window_s=SCALE_WINDOW_S
-            )
+            if gnss_calibration is None:
+                log_scale, scale_diagnostics = speed_scale_initialization(
+                    trajectory, self.initial_speed_kmh / 3.6, window_s=SCALE_WINDOW_S
+                )
+                scale_source = "initial_speed_path"
+            else:
+                scale = float(gnss_calibration["methods"][name]["scale"])
+                if not np.isfinite(scale) or scale <= 0:
+                    raise ValueError(f"Некорректный масштаб в калибровке: {name}={scale}")
+                log_scale = float(np.log(scale))
+                scale_diagnostics = gnss_calibration["methods"][name]["calibration"]
+                scale_source = f"gnss_{gnss_calibration['selected_window_s']:g}s"
             scale = float(np.exp(log_scale))
             self.visual_initialization[name] = {
                 "R_WV": rotation,
                 "t_WV": np.zeros(3),
                 "initial_log_scale": log_scale,
                 "initial_scale": scale,
+                "scale_source": scale_source,
                 "calibration_status": alignment.get(
                     "calibration_status", "identity_map_assumption_unverified"
                 ),
@@ -367,6 +387,7 @@ class FusionExperiment:
             config = replace(
                 config,
                 initial_log_scale=initialization["initial_log_scale"],
+                scale_mode="frozen" if self.freeze_scale else "estimate_log",
                 R_WV=initialization["R_WV"].copy(),
                 t_WV=initialization["t_WV"].copy(),
                 calibration_status=initialization["calibration_status"],
@@ -425,6 +446,8 @@ class FusionExperiment:
             "created": datetime.now().isoformat(),
             "preprocessing": PREPROCESSING,
             "initial_speed_kmh": self.initial_speed_kmh,
+            "freeze_scale": self.freeze_scale,
+            "scale_calibration": self.scale_calibration,
             "use_motion_alignment": self.use_motion_alignment,
             "use_vo_rotation": self.use_vo_rotation,
             "rotation_only": self.rotation_only,
@@ -442,7 +465,7 @@ class FusionExperiment:
             "metrics": {
                 "primary": "yaw_translation_without_scale",
                 "secondary": "sim3_form_only",
-                "gnss_used_only_after_filter": True,
+                "gnss_used_only_after_filter": self.scale_calibration is None,
                 "reference_orientation_available": False,
             },
         })
@@ -697,6 +720,14 @@ def main():
         "--imu-tilt-only", action="store_true",
         help="Из ориентации БИНС использовать только крен и тангаж",
     )
+    parser.add_argument(
+        "--freeze-scale", action="store_true",
+        help="Не оценивать масштаб VO, сохраняя его начальное значение",
+    )
+    parser.add_argument(
+        "--scale-calibration", type=Path, default=None,
+        help="JSON с фиксированным масштабом по ГНСС; требуется --freeze-scale",
+    )
     args = parser.parse_args()
     FusionExperiment(
         args.run_id,
@@ -707,6 +738,8 @@ def main():
         rotation_only=args.rotation_only,
         vo_vertical_only=args.vo_vertical_only,
         imu_tilt_only=args.imu_tilt_only,
+        freeze_scale=args.freeze_scale,
+        scale_calibration=args.scale_calibration,
     ).run()
 
 

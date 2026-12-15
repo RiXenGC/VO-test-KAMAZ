@@ -324,6 +324,38 @@ def test_frozen_scale_has_zero_variance_and_no_information_updates():
     assert np.all(H[:, SCALE] == 0)
 
 
+def test_nonzero_frozen_scale_is_preserved_and_not_estimated():
+    times = np.linspace(0.0, 0.2, 5)
+    imu = synthetic_imu(times)
+    vo = np.column_stack((times, np.ones((len(times), 3)), np.zeros((len(times), 4))))
+    initial_log_scale = np.log(2.5)
+    for method in ("ESKF", "UKF"):
+        config = FilterConfig(
+            scale_mode="frozen", use_orientation_updates=False,
+            initial_log_scale=initial_log_scale,
+        )
+        result = run_filter(imu, vo, config, method)
+        assert np.allclose(result["scale"], 2.5)
+        assert np.allclose(result["log_scale"], initial_log_scale)
+        assert result["diagnostics"]["scale_information"]["accepted_updates"] == 0
+
+        external = sample_state()
+        external.log_scale = initial_log_scale
+        external_config = FilterConfig(
+            scale_mode="frozen", use_orientation_updates=False,
+            external_state=external,
+        )
+        external_result = run_filter(imu, vo, external_config, method)
+        assert np.allclose(external_result["scale"], 2.5)
+        assert np.allclose(external_result["log_scale"], initial_log_scale)
+
+    state = sample_state()
+    state.log_scale = initial_log_scale
+    h, H = visual_measurement(state, np.ones(3), config)
+    np.testing.assert_allclose(h, state.p - 2.5)
+    assert np.all(H[:, SCALE] == 0)
+
+
 def test_dropout_logs_relative_intervals_and_age_of_last_accepted_pose():
     times = np.linspace(1000.0, 1000.4, 9)
     imu = synthetic_imu(times)

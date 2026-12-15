@@ -42,8 +42,8 @@ def arguments():
     )
     parser.add_argument("--methods", nargs="+", choices=["ORB", "DSO"], default=["ORB", "DSO"])
     parser.add_argument("--speeds", nargs="+", type=float, default=DEFAULT_SPEEDS)
-    parser.add_argument("--skip-run", action="store_true", help="Только метрики по имеющимся TUM")
-    parser.add_argument("--force", action="store_true", help="Повторить вычисления даже при наличии TUM")
+    parser.add_argument("--skip-run", action="store_true", help="Только метрики по сохранённым NPZ/TUM")
+    parser.add_argument("--force", action="store_true", help="Повторить вычисления даже при наличии NPZ/TUM")
     return parser.parse_args()
 
 
@@ -51,10 +51,11 @@ def run_notebook(method, speed, force=False):
     """Запускает ноутбук в режиме постоянной скорости в отдельную папку."""
     output_dir = ROOT / "results" / "VO" / "speed_sweep" / f"{method}_speed_{speed:g}"
     tum_path = output_dir / f"{method.lower()}_tum.txt"
+    matrix_path = output_dir / f"{method.lower()}_matrix.npz"
     summary_path = output_dir / f"{method.lower()}_summary.json"
 
     current = False
-    if tum_path.is_file() and summary_path.is_file() and not force:
+    if (tum_path.is_file() or matrix_path.is_file()) and summary_path.is_file() and not force:
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         current = (
             summary.get("motion_scale_mode") == "constant_speed"
@@ -111,10 +112,16 @@ def nearest_pairs(source_times, source_xyz, reference_times, reference_xyz, tole
 
 def evaluate(method, speed, gnss, camera_count):
     """Вычисляет Sim(3) после завершения VO, не возвращая его в алгоритм."""
-    path = ROOT / "results" / "VO" / "speed_sweep" / f"{method}_speed_{speed:g}" / f"{method.lower()}_tum.txt"
-    if not path.is_file():
-        raise FileNotFoundError(f"Нет результата: {path}")
-    trajectory = np.loadtxt(path)
+    directory = ROOT / "results" / "VO" / "speed_sweep" / f"{method}_speed_{speed:g}"
+    matrix_path = directory / f"{method.lower()}_matrix.npz"
+    tum_path = directory / f"{method.lower()}_tum.txt"
+    if matrix_path.is_file():
+        with np.load(matrix_path) as data:
+            trajectory = np.column_stack((data["timestamp"], data["position"]))
+    elif tum_path.is_file():
+        trajectory = np.loadtxt(tum_path)
+    else:
+        raise FileNotFoundError(f"Нет результата: {matrix_path} или {tum_path}")
     source, reference, times = nearest_pairs(
         trajectory[:, 0], trajectory[:, 1:4], gnss["timestamp"], gnss["xyz"]
     )
@@ -131,6 +138,8 @@ def evaluate(method, speed, gnss, camera_count):
         "sim3_scale": scale,
         "sim3_rotation": rotation.tolist(),
         "sim3_translation": translation.tolist(),
+        "reference_timestamp": float(times[0]),
+        "reference_origin": reference[0].tolist(),
     })
     aligned_dir = ROOT / "results" / "metrics" / "speed_sweep"
     aligned_dir.mkdir(parents=True, exist_ok=True)
@@ -162,11 +171,18 @@ def save_metrics(rows):
     )
 
 
-def plot_evaluations(method, evaluations, output_path):
-    """Строит полную траекторию без title и с легендой только ГНСС/скорости."""
+def common_reference(evaluations, gnss):
+    first_metrics = next(iter(evaluations.values()))[0]
+    start = first_metrics["reference_timestamp"]
+    mask = gnss["timestamp"] >= start
+    return gnss["xyz"][mask] - first_metrics["reference_origin"]
+
+
+def plot_evaluations(method, evaluations, gnss, output_path):
+    """Строит все варианты VO и полный опорный трек без title."""
     FIGURES_DIR.mkdir(parents=True, exist_ok=True)
     figure, axis = plt.subplots(figsize=(13, 8))
-    reference = next(iter(evaluations.values()))[2]
+    reference = common_reference(evaluations, gnss)
     for speed, (metrics, aligned, _) in evaluations.items():
         axis.plot(
             aligned[:, 0], aligned[:, 1], color=COLORS[speed], linewidth=1.5,
@@ -197,16 +213,25 @@ def main():
             for speed in speeds:
                 run_notebook(method, speed, force=args.force)
 
+    camera_times = np.loadtxt(ROOT / "calib" / "times.txt")
     gnss_data = np.genfromtxt(
         ROOT / "results" / "GNSS" / "gnss_one.csv", delimiter=",", names=True
     )
+    camera_mask = (
+        (gnss_data["timestamp"] >= camera_times[0])
+        & (gnss_data["timestamp"] <= camera_times[-1])
+    )
+    gnss_data = gnss_data[camera_mask]
+    if len(gnss_data) < 3:
+        raise RuntimeError("ГНСС не перекрывает полный интервал камеры")
     gnss = {
         "timestamp": gnss_data["timestamp"],
         "xyz": np.column_stack([gnss_data[name] for name in ["east", "north", "up"]]),
     }
-    camera_count = len(np.loadtxt(ROOT / "calib" / "times.txt"))
+    camera_count = len(camera_times)
 
     all_rows = []
+    all_evaluations = {}
     best = {}
     for method in methods:
         evaluations = {}
@@ -220,6 +245,7 @@ def main():
                 f"полнота={metrics['completeness_percent']:.2f}%",
                 flush=True,
             )
+        all_evaluations[method] = evaluations
         best[method] = min(
             (metrics for metrics, _, _ in evaluations.values()),
             key=lambda metrics: metrics["ATE_RMSE"],
@@ -231,7 +257,8 @@ def main():
         )
         suffix = method.lower()
         plot_evaluations(
-            method, evaluations, FIGURES_DIR / f"speed_sweep_full_trajectories_{suffix}.png"
+            method, evaluations, gnss,
+            FIGURES_DIR / f"speed_sweep_full_trajectories_{suffix}.png",
         )
 
     save_metrics(all_rows)
@@ -242,9 +269,9 @@ def main():
     if len(methods) == 2:
         figure, axes = plt.subplots(1, 2, figsize=(22, 8))
         for axis, method in zip(axes, methods):
-            reference = None
-            for speed in speeds:
-                metrics, aligned, reference = evaluate(method, speed, gnss, camera_count)
+            evaluations = all_evaluations[method]
+            reference = common_reference(evaluations, gnss)
+            for speed, (metrics, aligned, _) in evaluations.items():
                 axis.plot(
                     aligned[:, 0], aligned[:, 1], color=COLORS[speed], linewidth=1.4,
                     label=f"{speed:g} км/ч",
